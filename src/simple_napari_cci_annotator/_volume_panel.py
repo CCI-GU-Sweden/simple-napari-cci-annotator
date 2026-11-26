@@ -120,6 +120,7 @@ class _VolumeLoadWorker(QThread):
                     digest = _source_digest(
                         self.volume, cancelled=self._cancel.is_set,
                         progress=lambda z: self.progress.emit(0, 1, f"Verifying source Z={z}"),
+                        scheme=manifest["contract"].get("source_fingerprint_scheme", "full-v1"),
                     )
                     matched = digest == manifest["contract"]["source_pixels_sha256"]
                 colors = {0: (0, 0, 0, 0), None: (0.7, 0.7, 0.7, 1)}
@@ -294,6 +295,9 @@ class VolumePanel(QWidget):
         self.predict_button = QPushButton("Predict Z Slices")
         self.predict_button.clicked.connect(self.start)
         self.resume_button = QPushButton("Resume Saved Run")
+        self.resume_button.setToolTip(
+            "New runs check sampled source regions on resume; changes outside those regions may go undetected."
+        )
         self.resume_button.clicked.connect(lambda: self.start(resume=True))
         self.cancel_button = QPushButton("Cancel 3D")
         self.cancel_button.clicked.connect(self.cancel)
@@ -808,7 +812,9 @@ class VolumePanel(QWidget):
         total = len(manifest["slices"])
         self.progress.setRange(0, total)
         self.progress.setValue(completed)
-        note = "Raw volume aligned." if matched and source_present else "Raw overlay unavailable: select the matching source volume and reopen."
+        note = ("Raw volume aligned (sampled source check)." if
+                manifest["contract"].get("source_fingerprint_scheme") == "sample-v1" else
+                "Raw volume aligned.") if matched and source_present else "Raw overlay unavailable: select the matching source volume and reopen."
         partial = " Missing slices are unfinished, shown as zeros." if completed < total else ""
         self.status.setText(f"3D: {completed}/{total} slices · {len(records)} unassembled instances. {note}{partial}")
 

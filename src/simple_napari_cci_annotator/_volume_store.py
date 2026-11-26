@@ -115,9 +115,12 @@ class VolumeMaskStore:
         writer = _writer_lock(root)
         try:
             (root / "slices").mkdir()
-            masks = np.lib.format.open_memmap(
-                root / "slice_masks.npy", mode="w+", dtype=np.uint32, shape=shape
-            )
+            from ._volume_zarr import _require_zarr
+            _require_zarr()
+            import zarr
+            masks = zarr.open_array(str(root / "slice_masks.zarr"), mode="w",
+                                    zarr_format=3, shape=shape, dtype="uint32",
+                                    chunks=(1, min(512, shape[1]), min(512, shape[2])))
         except Exception:
             writer.close()
             raise
@@ -168,10 +171,13 @@ class VolumeMaskStore:
                 }
             ):
                 raise ValueError("Invalid volume manifest")
-            masks = np.load(
-                root / "slice_masks.npy", mmap_mode="r+" if writable else "r",
-                allow_pickle=False,
-            )
+            if (root / "slice_masks.zarr").exists():
+                from ._volume_zarr import _require_zarr
+                _require_zarr()
+                import zarr
+                masks = zarr.open_array(str(root / "slice_masks.zarr"), mode="r+" if writable else "r")
+            else:
+                masks = np.load(root / "slice_masks.npy", mmap_mode="r+" if writable else "r", allow_pickle=False)
             if masks.shape != shape or masks.dtype != np.dtype("uint32"):
                 raise ValueError("Stored array does not match the manifest")
             store = cls(root, manifest, masks, writable=writable, writer=writer)
@@ -199,13 +205,13 @@ class VolumeMaskStore:
             return store
         except (KeyError, TypeError, ValueError, OSError) as exc:
             if masks is not None:
-                masks._mmap.close()
+                _close_masks(masks)
             if writer is not None:
                 writer.close()
             raise VolumeStorageError("Stored volume manifest or mask is invalid.") from exc
         except Exception:
             if masks is not None:
-                masks._mmap.close()
+                _close_masks(masks)
             if writer is not None:
                 writer.close()
             raise
@@ -249,7 +255,7 @@ class VolumeMaskStore:
         if metadata_digest != entry.get("metadata_sha256"):
             raise VolumeStorageError("Slice metadata checksum does not match.")
         metadata = _read_json(path)
-        mask = self._masks[index]
+        mask = _MaskPlane(self._masks, index)
         if (
             metadata.get("z_index") != entry["z_index"]
             or metadata.get("shape") != list(mask.shape)
@@ -320,13 +326,20 @@ class VolumeMaskStore:
             ],
         }
         # Data and metadata must become durable before the commit marker.
-        offset = 0
-        for block in _mask_blocks(mask):
-            self._masks[index, offset:offset + len(block), :] = block
-            offset += len(block)
-        self._masks.flush()
-        with (self.root / "slice_masks.npy").open("r+b") as stream:
-            os.fsync(stream.fileno())
+        if isinstance(self._masks, np.memmap):
+            offset = 0
+            for block in _mask_blocks(mask):
+                self._masks[index, offset:offset + len(block), :] = block
+                offset += len(block)
+        else:
+            for y in range(0, mask.shape[0], 512):
+                for x in range(0, mask.shape[1], 512):
+                    region = (slice(y, y + 512), slice(x, x + 512))
+                    self._masks[(index, *region)] = np.asarray(mask[region])
+        if isinstance(self._masks, np.memmap):
+            self._masks.flush()
+            with (self.root / "slice_masks.npy").open("r+b") as stream:
+                os.fsync(stream.fileno())
         path = self._metadata_path(index)
         _atomic_json(path, metadata)
         entry = {
@@ -371,7 +384,7 @@ class VolumeMaskStore:
         if unique_ids and sum(counts) > np.iinfo(np.uint32).max:
             raise VolumeStorageError("Display instance IDs exceed uint32 capacity.")
         source = _StoredMaskArray(
-            self.root / "slice_masks.npy", self._masks.shape,
+            self.root / ("slice_masks.npy" if isinstance(self._masks, np.memmap) else "slice_masks.zarr"), self._masks.shape,
             tuple(entry["complete"] for entry in self._manifest["slices"]),
             tuple(np.cumsum([0] + counts[:-1])) if unique_ids else (0,) * len(counts),
         )
@@ -395,7 +408,7 @@ class VolumeMaskStore:
 
     def close(self) -> None:
         if not self._closed:
-            self._masks._mmap.close()
+            _close_masks(self._masks)
             if self._writer is not None:
                 self._writer.close()
             self._closed = True
@@ -405,6 +418,20 @@ class VolumeMaskStore:
 
     def __exit__(self, *args):
         self.close()
+
+
+def _close_masks(masks):
+    if isinstance(masks, np.memmap):
+        masks._mmap.close()
+
+
+class _MaskPlane:
+    def __init__(self, masks, index):
+        self.masks, self.index = masks, index
+        self.shape, self.dtype = masks.shape[1:], masks.dtype
+
+    def __getitem__(self, index):
+        return self.masks[(self.index, *index)]
 
 
 class _StoredMaskArray:
@@ -426,7 +453,11 @@ class _StoredMaskArray:
         if not isinstance(z_index, slice):
             raise VolumeStorageError("Stored view expects Z slices.")
         indices = range(*z_index.indices(self.shape[0]))
-        masks = np.load(self.path, mmap_mode="r", allow_pickle=False)
+        if self.path.suffix == ".zarr":
+            import zarr
+            masks = zarr.open_array(str(self.path), mode="r")
+        else:
+            masks = np.load(self.path, mmap_mode="r", allow_pickle=False)
         try:
             result = masks[index].copy()
             for target, source in enumerate(indices):
@@ -437,4 +468,4 @@ class _StoredMaskArray:
                     block[block > 0] += np.uint32(self.offsets[source])
             return result
         finally:
-            masks._mmap.close()
+            _close_masks(masks)
