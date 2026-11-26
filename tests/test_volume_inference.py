@@ -375,10 +375,9 @@ def test_corrupt_committed_slice_is_recomputed_on_resume(tmp_path, damage):
     elif damage == "metadata_corrupt":
         path.write_text("{}")
     else:
-        mask = np.load(tmp_path / "run" / "slice_masks.npy", mmap_mode="r+")
+        import zarr
+        mask = zarr.open_array(str(tmp_path / "run" / "slice_masks.zarr"), mode="r+")
         mask[1, 0, 0] = 10
-        mask.flush()
-        mask._mmap.close()
     with pytest.raises(VolumeStorageError):
         VolumeMaskStore.open(tmp_path / "run")
     result = pipeline.run(tmp_path / "run", resume=True)
@@ -386,6 +385,17 @@ def test_corrupt_committed_slice_is_recomputed_on_resume(tmp_path, damage):
     assert len(pipeline.predictor.calls) == 4
     with VolumeMaskStore.open(result.run_root) as store:
         assert np.all(store.read_slice(1)[0] == 1)
+
+
+def test_sampled_source_fingerprint_detects_sampled_changes_only():
+    from simple_napari_cci_annotator._volume_inference import _source_digest
+
+    source = volume(shape=(1, 2048, 2048))
+    before = _source_digest(source, scheme="sample-v1")
+    source.data[0, 600, 100] += 1
+    assert _source_digest(source, scheme="sample-v1") == before
+    source.data[0, 0, 0] += 1
+    assert _source_digest(source, scheme="sample-v1") != before
 
 
 def test_interrupted_manifest_commit_is_not_counted_as_a_completed_slice(tmp_path, monkeypatch):

@@ -90,10 +90,10 @@ class VolumeInferenceRunner:
             raise VolumeInferenceError("Slice instance IDs exceed uint32 capacity.")
         if type(settings.chunked) is not bool:
             raise VolumeInferenceError("Chunked mode must be true or false.")
-        if settings.chunked:
-            from ._volume_zarr import _require_zarr
+        from ._volume_zarr import _require_zarr
 
-            _require_zarr()
+        _require_zarr()
+        if settings.chunked:
             processing = self.volume.processing
             if processing.filter_method == "low_pass" or processing.normalization not in {
                 "min_max", "simple_max", "fixed_range", "dtype_range", "percentile"
@@ -139,10 +139,17 @@ class VolumeInferenceRunner:
         store = None
         try:
             _check_cancelled(cancelled)
-            report(0, "Verifying source pixels and model before inference")
+            # Older runs used a full pixel digest; retain it for safe resume.
+            scheme = "sample-v1"
+            if resume and (root / "run.json").exists():
+                import json
+                saved = json.loads((root / "run.json").read_text(encoding="utf-8"))
+                scheme = saved["contract"].get("source_fingerprint_scheme", "full-v1")
+            report(0, "Checking source samples and model before inference")
             source_digest = _source_digest(
                 self.volume, cancelled=cancelled,
                 progress=lambda z: report(0, f"Verifying source Z={z}"),
+                scheme=scheme,
             )
             _check_cancelled(cancelled)
             model_path = Path(self.predictor.path).resolve()
@@ -162,6 +169,8 @@ class VolumeInferenceRunner:
                 "tile_workers": 1,
                 "mask_dtype": "uint32",
             }
+            if scheme != "full-v1":
+                contract["source_fingerprint_scheme"] = scheme
             if self.settings.chunked:
                 contract["execution_mode"] = "chunked-v1"
             _check_cancelled(cancelled)
@@ -259,11 +268,12 @@ def _check_cancelled(cancelled) -> None:
 
 
 def _source_digest(
-    volume: PreparedVolume, *, cancelled=None, progress=None
+    volume: PreparedVolume, *, cancelled=None, progress=None, scheme="full-v1"
 ) -> str:
     """Hash selected raw pixels in bounded XY blocks, independent of storage.
 
-    Only selected acquisition indices and consumed channels are fingerprinted.
+    Sample mode checks three deterministic regions per selected slice and
+    channel; changes elsewhere can go undetected. Full mode supports old runs.
     Channel order and source shape are also recorded in the run contract.
     """
     digest = hashlib.sha256()
@@ -274,19 +284,25 @@ def _source_digest(
     })
     if axes.channel is None:
         channels = [None]
+    if scheme not in {"full-v1", "sample-v1"}:
+        raise VolumeInferenceError("Unknown source fingerprint scheme.")
     for z_index in volume.selection.z_indices:
         if progress is not None:
             progress(z_index)
         plane = volume.selection.plane(z_index)
         for channel in channels:
-            for y in range(0, volume.source_shape[axes.y], 512):
-                for x in range(0, volume.source_shape[axes.x], 512):
-                    _check_cancelled(cancelled)
-                    index = list(plane.axis_indices)
-                    index[axes.y] = slice(y, y + 512)
-                    index[axes.x] = slice(x, x + 512)
-                    if axes.channel is not None:
-                        index[axes.channel] = channel
-                    block = np.asarray(volume.data[tuple(index)])
-                    digest.update(np.ascontiguousarray(block).tobytes())
+            height, width = volume.source_shape[axes.y], volume.source_shape[axes.x]
+            positions = ((y, x) for y in range(0, height, 512) for x in range(0, width, 512))
+            if scheme == "sample-v1":
+                positions = sorted({(0, 0), (max(0, (height - 512) // 2), max(0, (width - 512) // 2)),
+                                    (max(0, height - 512), max(0, width - 512))})
+            for y, x in positions:
+                _check_cancelled(cancelled)
+                index = list(plane.axis_indices)
+                index[axes.y] = slice(y, y + 512)
+                index[axes.x] = slice(x, x + 512)
+                if axes.channel is not None:
+                    index[axes.channel] = channel
+                block = np.asarray(volume.data[tuple(index)])
+                digest.update(np.ascontiguousarray(block).tobytes())
     return digest.hexdigest()
