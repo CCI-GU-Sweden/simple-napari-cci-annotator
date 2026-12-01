@@ -121,6 +121,8 @@ class SegmentationIO:
             payload = json.loads(instances_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             raise SegmentationError(f"Could not load segmentation: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise SegmentationError("Instance metadata must be a JSON object.")
         if mask.dtype != np.dtype("uint32"):
             raise SegmentationError(
                 f"Canonical masks must be uint32; found {mask.dtype}."

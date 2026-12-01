@@ -272,7 +272,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._normalization_combo = QComboBox()
         self._normalization_combo.setToolTip(
             "Scaling is applied independently to each selected channel of the current "
-            "2D plane. Preview it before the first save; it then locks for the project."
+            "2D plane. Preview it before confirming the first training crop."
         )
         for method, display_name in NORMALIZATION_METHODS.items():
             self._normalization_combo.addItem(display_name, method)
@@ -383,8 +383,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._instance_details_label = QLabel("Selected instance: unavailable")
         self._instance_details_label.setWordWrap(True)
         self._save_annotation_button.clicked.connect(self._on_save_annotation)
-        self._validate_project_button = QPushButton("Validate Project")
-        self._validate_project_button.clicked.connect(self._on_validate_project)
 
         self._review_sample_combo = QComboBox()
         self._review_sample_combo.setToolTip(
@@ -511,25 +509,27 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._patch_size_combo.addItem("512 × 512", 512)
         self._patch_size_combo.setToolTip(
             "Fixed size of every canonical training sample. It locks after the "
-            "first sample is saved."
+            "first crop is confirmed."
         )
         self._patch_size_combo.currentIndexChanged.connect(
             self._on_patch_size_changed
         )
         self._patch_contract_label = QLabel(
-            "Training patch size is not locked until the first crop is saved."
+            "Training patch size locks when the first crop is confirmed."
         )
         self._patch_contract_label.setWordWrap(True)
         self._select_crop_button = QPushButton("Select Training Crop")
         self._select_crop_button.clicked.connect(self._on_select_training_crop)
         self._create_crop_button = QPushButton("Create / Refresh Crop")
         self._create_crop_button.clicked.connect(self._on_create_training_crop)
+        self._crop_availability_label = QLabel()
+        self._crop_availability_label.setWordWrap(True)
         self._save_crop_button = QPushButton("Add Crop + Corrections")
         self._save_crop_button.clicked.connect(self._on_save_training_crop)
         self._return_crop_button = QPushButton("Return to Source")
         self._return_crop_button.clicked.connect(self._on_return_to_source)
         self._crop_status_label = QLabel(
-            "Crop: run inference, then place a crop over a failure location."
+            "Crop: select a region to annotate or correct."
         )
         self._crop_status_label.setWordWrap(True)
 
@@ -706,7 +706,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
         annotation_layout.addWidget(self._class_counts_label)
         annotation_layout.addWidget(self._label_status_label)
         annotation_layout.addLayout(annotation_buttons)
-        annotation_layout.addWidget(self._validate_project_button)
         self._annotation_section = CollapsibleSection(
             "Image and annotations",
             annotation_layout,
@@ -827,6 +826,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         crop_layout.addLayout(crop_form)
         crop_layout.addWidget(self._patch_contract_label)
         crop_layout.addLayout(crop_buttons)
+        crop_layout.addWidget(self._crop_availability_label)
         crop_layout.addLayout(crop_save_buttons)
         crop_layout.addWidget(self._crop_status_label)
         self._crop_section = CollapsibleSection(
@@ -2807,7 +2807,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         else:
             self._locked_processing_settings = None
             self._processing_lock_label.setText(
-                "Image conversion will lock after the first converted image is saved."
+                "Image conversion will lock when you confirm the first training crop."
             )
 
         image_layer = self._image_for_annotation()
@@ -3221,7 +3221,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         else:
             self._patch_contract_label.setText(
                 f"Proposed contract: {size}×{size}, padding value "
-                f"{contract['padding_value']} · locks after first save"
+                f"{contract['padding_value']} · locks when the first crop is confirmed"
             )
 
     def _on_patch_size_changed(self, index: int = -1) -> None:
@@ -3238,7 +3238,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         )
         self._patch_contract_label.setText(
             f"Proposed contract: {size}×{size}, padding value "
-            f"{padding_value} · locks after first save"
+            f"{padding_value} · locks when the first crop is confirmed"
         )
         selection = self._get_layer_by_name(self.CROP_SELECTION_LAYER_NAME)
         if selection is not None and self._crop_bounds is None:
@@ -3261,18 +3261,22 @@ class SimpleCciAnnotatorQWidget(QWidget):
         if not self._is_source_image_layer(image_layer):
             self._show_error("Select a source image layer first.")
             return
-        if (
+        if self._annotation_deferred or (
             self._project.config.task == "segment"
             and not self._segmentation_matches_image(image_layer)
         ):
-            self._show_error(
-                "Load the matching image and instance mask before selecting a crop."
-            )
-            return
+            self._load_annotations_for_image(image_layer, force=True)
+            if self._annotation_deferred or (
+                self._project.config.task == "segment"
+                and not self._segmentation_matches_image(image_layer)
+            ):
+                return
         try:
             converted = self._convert_current_image(image_layer)
         except ImageConversionError as exc:
             self._show_error(f"Could not prepare training crop:\n{exc}")
+            return
+        if not self._confirm_crop_settings(converted):
             return
         height, width = converted.data.shape[:2]
         center_y, center_x = self._current_view_center(
@@ -3312,6 +3316,47 @@ class SimpleCciAnnotatorQWidget(QWidget):
             "Create / Refresh Crop."
         )
         self._update_action_state()
+
+    def _confirm_crop_settings(self, converted: ConvertedImage) -> bool:
+        project = self._project
+        if project is None:
+            return False
+        if project.config.image_processing.get("locked") and project.config.training_patch.get("locked"):
+            return True
+        settings = converted.settings
+        channels = ("Grayscale" if settings.channel_axis is None else
+                    f"axis {settings.channel_axis}, RGB channels {settings.rgb_channels}")
+        normalization = settings.normalization
+        if settings.lower is not None and settings.upper is not None:
+            normalization += f" ({settings.lower:g} to {settings.upper:g})"
+        image_filter = settings.filter_method
+        if settings.filter_method != "none":
+            image_filter += f" (radius {settings.filter_radius})"
+        size = self._training_patch_size()
+        response = QMessageBox.question(
+            self, "Confirm project settings",
+            f"Lock these settings for this project?\n\n"
+            f"Channels: {channels}\nFilter: {image_filter}\n"
+            f"Normalization: {normalization} (per plane and channel)\n"
+            f"Output: RGB {settings.output_dtype}\nTraining patch: {size} × {size}\n\n"
+            "These settings cannot be changed after confirmation.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if response != QMessageBox.Yes:
+            return False
+        try:
+            project.lock_crop_settings(
+                settings.to_mapping(), size,
+                padding_value=int(project.config.training_patch["padding_value"]),
+            )
+        except (ProjectError, ImageConversionError, OSError) as exc:
+            self._show_error(f"Could not lock project settings:\n{exc}")
+            return False
+        self._apply_project_processing_settings()
+        self._apply_project_patch_settings()
+        self._update_project_status()
+        self._update_action_state()
+        return True
 
     def _on_create_training_crop(self) -> None:
         if self._project is None:
@@ -5025,25 +5070,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._training_worker = None
         self._update_action_state()
 
-    def _on_validate_project(self) -> None:
-        if self._annotation_io is None:
-            self._show_error("Create or open a project first.")
-            return
-        report = self._annotation_io.validate_project()
-        summary = (
-            f"Images: {report.image_count}\nLabels: {report.label_count}\n"
-            f"Pairs: {report.paired_count}\nBoxes: {report.box_count}"
-        )
-        if report.is_valid:
-            self._show_info("Project validation passed.\n\n" + summary)
-        else:
-            details = "\n".join(f"• {error}" for error in report.errors[:20])
-            if len(report.errors) > 20:
-                details += f"\n• … and {len(report.errors) - 20} more"
-            self._show_error(
-                "Project validation failed.\n\n" + summary + "\n\n" + details
-            )
-
     def _update_action_state(self) -> None:
         has_project = self._project is not None
         is_segment = bool(has_project and self._project.config.task == "segment")
@@ -5112,9 +5138,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
             )
         else:
             self._save_annotation_button.setToolTip("")
-        self._validate_project_button.setEnabled(
-            has_project and not is_segment and not running
-        )
         self._preview_button.setEnabled(
             has_project and has_image and not running and not has_crop
         )
@@ -5162,11 +5185,25 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._patch_size_combo.setEnabled(
             has_project and not patch_locked and not running and not has_crop
         )
-        self._select_crop_button.setEnabled(
-            has_project and has_image and not running and not self._annotation_deferred
-        )
+        can_select_crop = has_project and self._is_source_image_layer(image_layer) and not running
+        self._select_crop_button.setEnabled(can_select_crop)
+        reason = ("Create or open a project first." if not has_project else
+                  "Select a source image layer first." if not self._is_source_image_layer(image_layer) else
+                  "Wait for the current operation to finish." if running else
+                  "Select a crop; the current plane's annotation is loaded automatically.")
+        self._select_crop_button.setToolTip(reason)
         self._create_crop_button.setEnabled(
             has_project and has_crop_selection and not running
+        )
+        self._create_crop_button.setToolTip(
+            "Wait for the current operation to finish." if running else
+            "Create or open a project first." if not has_project else
+            "Select a training crop first." if not has_crop_selection else
+            "Create or refresh the selected crop."
+        )
+        self._crop_availability_label.setText(
+            reason if not can_select_crop else
+            "Select a training crop first." if not has_crop_selection else ""
         )
         self._save_crop_button.setEnabled(
             has_crop

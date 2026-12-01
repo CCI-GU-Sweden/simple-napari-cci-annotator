@@ -1288,6 +1288,18 @@ class _Viewer:
         return layer
 
 
+@pytest.fixture(autouse=True)
+def accept_crop_settings_confirmation(monkeypatch):
+    original = widget_module.QMessageBox.question
+
+    def question(parent, title, *args, **kwargs):
+        if title == "Confirm project settings":
+            return widget_module.QMessageBox.Yes
+        return original(parent, title, *args, **kwargs)
+
+    monkeypatch.setattr(widget_module.QMessageBox, "question", question)
+
+
 def test_widget_starts_with_disabled_model_controls(qtbot):
     widget = SimpleCciAnnotatorQWidget(_Viewer())
     qtbot.addWidget(widget)
@@ -1298,6 +1310,51 @@ def test_widget_starts_with_disabled_model_controls(qtbot):
     assert not widget._choose_model_button.isEnabled()
     assert not widget._predict_button.isEnabled()
     assert not widget._save_annotation_button.isEnabled()
+    assert "project" in widget._select_crop_button.toolTip().lower()
+
+
+def test_first_crop_confirms_settings_and_loads_zarr_plane(tmp_path, qtbot, monkeypatch):
+    import dask.array as da
+    import zarr
+
+    path = tmp_path / "stack.zarr"
+    source = zarr.open_array(str(path), mode="w", zarr_format=3,
+                             shape=(3, 16, 16), chunks=(1, 8, 8), dtype="uint16")
+    viewer = _Viewer()
+    image = viewer.add_image(da.from_zarr(source), name="stack", metadata={"axes": "ZYX"})
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    errors = []
+    monkeypatch.setattr(widget, "_show_error", errors.append)
+    project = ProjectStore.initialize(tmp_path / "project", task="segment")
+    widget._set_project(project)
+    widget._set_combo_data(widget._filter_combo, "median")
+    widget._set_combo_data(widget._normalization_combo, "percentile")
+    assert not project.config.image_processing.get("locked")
+    assert widget._select_crop_button.isEnabled()
+    prompts = []
+    def cancel(parent, title, message, *args):
+        prompts.append(message)
+        return widget_module.QMessageBox.Cancel
+    monkeypatch.setattr(widget_module.QMessageBox, "question", cancel)
+    widget._on_select_training_crop()
+    assert not project.config.image_processing["locked"]
+    assert not project.config.training_patch["locked"]
+    assert not widget._create_crop_button.isEnabled()
+    assert "median" in prompts[0] and "percentile" in prompts[0] and "1024" in prompts[0]
+    monkeypatch.setattr(widget_module.QMessageBox, "question", lambda *args: widget_module.QMessageBox.Yes)
+    widget._on_select_training_crop()
+    assert not errors
+    assert widget._create_crop_button.isEnabled()
+    assert project.config.image_processing["locked"]
+    assert project.config.training_patch["locked"]
+    assert ProjectStore.load(project.paths.root).config.image_processing["filter"]["method"] == "median"
+    assert widget._segmentation_matches_image(image)
+    widget._on_create_training_crop()
+    assert not errors
+    assert widget._crop_segmentation_layer() is not None
+    widget._crop_dirty = False
 
 
 @pytest.mark.parametrize("task", ["detect", "segment"])

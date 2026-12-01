@@ -338,6 +338,28 @@ class ProjectStore:
         )
         self.update_config(updated)
 
+    def lock_crop_settings(self, settings: dict[str, Any], size: int, *, padding_value: int = 114) -> None:
+        """Lock conversion and patch together in one project configuration write."""
+        from ._image_adapter import ImageProcessingSettings
+
+        requested = ImageProcessingSettings.from_mapping(settings).to_mapping()
+        patch = _validate_training_patch(
+            {"size": size, "padding_value": padding_value, "locked": True}
+        )
+        if self.config.image_processing.get("locked") and not _image_processing_equivalent(
+            self.config.image_processing, requested
+        ):
+            raise ImageProcessingLockedError("Image-processing settings are locked for this project.")
+        if self.config.training_patch.get("locked") and self.config.training_patch != patch:
+            raise TrainingPatchLockedError("Training patch size and padding are locked for this project.")
+        self.update_config(ProjectConfig(
+            schema_version=self.config.schema_version,
+            name=self.config.name, created_at=self.config.created_at,
+            task=self.config.task, classes=dict(self.config.classes),
+            image_processing=requested, training_patch=patch,
+            dataset_split=dict(self.config.dataset_split),
+        ))
+
     def update_dataset_split(
         self,
         assignments: dict[str, str],
