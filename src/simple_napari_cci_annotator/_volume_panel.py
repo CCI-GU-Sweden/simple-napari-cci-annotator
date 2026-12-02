@@ -170,7 +170,8 @@ class _AssemblyWorker(QThread):
             path = self.path
             if self.settings is not None:
                 path = save_assembly(path, self.settings, cancelled=self._cancel.is_set,
-                                     progress=lambda n, total: self.progress.emit(n, total, "Linking slices"))
+                                     progress=lambda n, total: self.progress.emit(n, total, "Linking slices"),
+                                     write_progress=lambda n, total: self.progress.emit(n, total, "Saving assembled Zarr"))
             result = open_assembly(path, cancelled=self._cancel.is_set,
                                    progress=lambda n, total: self.progress.emit(n, total, "Verifying slice masks"))
             self.succeeded.emit((path, result))

@@ -1,7 +1,7 @@
 """Experimental adjacent-slice graph assembly for stored segmentation masks.
 
-This first stage returns a graph in memory; it does not write or display a
-3D label volume. Slice predictions are never modified.
+The saved graph records links and object identities; new assemblies also save
+the corresponding chunked 3D label volume. Slice predictions are not modified.
 """
 
 import hashlib
@@ -146,8 +146,8 @@ def _overlaps(store, first_z, second_z, shape, cancelled, block_size=512):
     return counts
 
 
-def save_assembly(root, settings=None, *, cancelled=None, progress=None):
-    """Publish a new assembly only after its graph is fully written."""
+def save_assembly(root, settings=None, *, cancelled=None, progress=None, write_progress=None):
+    """Publish a new assembly after its graph and label volume are written."""
     root = Path(root).expanduser().resolve()
     run_hash = hashlib.sha256((root / "run.json").read_bytes()).hexdigest()
     result = assemble_volume(root, settings, cancelled=cancelled, progress=progress)
@@ -164,11 +164,60 @@ def save_assembly(root, settings=None, *, cancelled=None, progress=None):
     }
     _atomic_json(folder / "graph.json", graph)
     _check_cancelled(cancelled)
+    _write_assembled_zarr(root, folder, result, cancelled=cancelled, progress=write_progress)
+    _check_cancelled(cancelled)
+    if hashlib.sha256((root / "run.json").read_bytes()).hexdigest() != run_hash:
+        raise VolumeStorageError("Source run changed during assembly.")
     _atomic_json(folder / "assembly.json", {
         "format_version": 1, "run_sha256": run_hash,
         "graph_sha256": hashlib.sha256((folder / "graph.json").read_bytes()).hexdigest(),
+        "label_volume": "assembled_labels.zarr",
     })
     return folder
+
+
+def _write_assembled_zarr(root, folder, result, *, cancelled=None, progress=None):
+    """Materialize object IDs one bounded XY block at a time."""
+    from ._volume_zarr import _require_zarr
+
+    _require_zarr()
+    import zarr
+
+    with VolumeMaskStore.open(root, cancelled=cancelled) as store:
+        run = store.manifest
+        geometry = run["contract"]["volume"]["geometry"]
+        shape = tuple(geometry["shape"])
+        start = run["contract"]["volume"]["selection"]["z_range"][0]
+        target = zarr.open_array(
+            str(folder / "assembled_labels.zarr"), mode="w", zarr_format=3,
+            shape=shape, chunks=(1, min(512, shape[1]), min(512, shape[2])),
+            dtype="uint32",
+        )
+        target.attrs.update({
+            "axes": "ZYX", "scale": geometry.get("scale", [1, 1, 1]),
+            "translate": geometry.get("translate", [0, 0, 0]),
+            "units": geometry.get("units", ["pixel", "pixel", "pixel"]),
+            "description": "Assembled object IDs; zero is background. See graph.json for classes and links.",
+            "assembly_settings": asdict(result.settings),
+        })
+        mappings = {}
+        for (z, local), obj in result.object_for_node.items():
+            mappings.setdefault(z, {})[local] = obj
+        for index in range(shape[0]):
+            _check_cancelled(cancelled)
+            z = start + index
+            mapping = mappings.get(z, {})
+            lookup = np.zeros(max(mapping, default=0) + 1, dtype=np.uint32)
+            for local, obj in mapping.items():
+                lookup[local] = obj
+            for y in range(0, shape[1], 512):
+                for x in range(0, shape[2], 512):
+                    _check_cancelled(cancelled)
+                    region = (slice(y, min(y + 512, shape[1])), slice(x, min(x + 512, shape[2])))
+                    block = store.read_block(z, *region)
+                    target[(index, *region)] = lookup[block]
+            if progress is not None:
+                progress(index + 1, shape[0])
 
 
 def open_assembly(folder, *, cancelled=None, progress=None):
@@ -199,6 +248,13 @@ def open_assembly(folder, *, cancelled=None, progress=None):
             if not store.complete:
                 raise ValueError("Incomplete source run")
             run = store.manifest
+            if "label_volume" in manifest:
+                if manifest["label_volume"] != "assembled_labels.zarr":
+                    raise ValueError("Invalid assembled label volume path")
+                import zarr
+                labels = zarr.open_array(str(folder / manifest["label_volume"]), mode="r")
+                if tuple(labels.shape) != tuple(run["contract"]["volume"]["geometry"]["shape"]) or labels.dtype != np.dtype("uint32"):
+                    raise ValueError("Invalid assembled label volume")
             for entry in run["slices"]:
                 if set(mappings.get(entry["z_index"], {})) != set(range(1, entry["instance_count"] + 1)):
                     raise ValueError("Assembly nodes do not match source run")

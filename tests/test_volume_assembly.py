@@ -1,7 +1,10 @@
 """Adjacent slice assembly preserves branches, conflicts and thresholds."""
 
+import json
+
 import numpy as np
 import pytest
+import zarr
 
 from simple_napari_cci_annotator._instance_mask import PredictedInstance, compose_predictions
 from simple_napari_cci_annotator._tiled_inference import InferenceCancelled
@@ -80,6 +83,14 @@ def test_saved_assembly_reopens_lazily_without_changing_source(tmp_path):
     assert folder != other
     _, _, graph, array = open_assembly(folder)
     np.testing.assert_array_equal(array.compute(), np.stack([first, second]))
+    saved = zarr.open_array(str(folder / "assembled_labels.zarr"), mode="r")
+    np.testing.assert_array_equal(saved[:], array.compute())
+    assert saved.attrs["axes"] == "ZYX"
+    assert saved.attrs["assembly_settings"]["minimum_fraction"] == 0.5
+    _, _, _, other_array = open_assembly(other)
+    other_saved = zarr.open_array(str(other / "assembled_labels.zarr"), mode="r")
+    np.testing.assert_array_equal(other_saved[:], other_array.compute())
+    assert not np.array_equal(other_saved[:], saved[:])
     assert graph["settings"]["minimum_fraction"] == 0.5
     assert len(graph["links"]) == 1
     with VolumeMaskStore.open(root) as store:
@@ -87,6 +98,42 @@ def test_saved_assembly_reopens_lazily_without_changing_source(tmp_path):
     (folder / "graph.json").write_text("{}", encoding="utf-8")
     with pytest.raises(VolumeStorageError, match="checksum"):
         open_assembly(folder)
+
+
+def test_legacy_graph_only_assembly_still_opens(tmp_path):
+    mask = np.ones((2, 2), dtype=np.uint32)
+    root = make_store(tmp_path, [mask], [{1: 0}])
+    folder = save_assembly(root)
+    path = folder / "assembly.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    del manifest["label_volume"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    _, _, _, array = open_assembly(folder)
+    np.testing.assert_array_equal(array.compute()[0], mask)
+
+
+def test_cancellation_during_label_write_does_not_publish_assembly(tmp_path):
+    mask = np.ones((2, 2), dtype=np.uint32)
+    root = make_store(tmp_path, [mask, mask], [{1: 0}, {1: 0}])
+    cancelled = [False]
+    with pytest.raises(InferenceCancelled):
+        save_assembly(root, cancelled=lambda: cancelled[0],
+                      write_progress=lambda n, total: cancelled.__setitem__(0, True))
+    folder = next((root / "assemblies").iterdir())
+    assert not (folder / "assembly.json").exists()
+
+
+def test_assembled_zarr_matches_lazy_view_across_chunk_boundaries(tmp_path):
+    first = np.zeros((520, 519), dtype=np.uint32)
+    first[508:516, 507:517] = 1
+    second = first.copy()
+    second[10:15, 20:25] = 2
+    root = make_store(tmp_path, [first, second], [{1: 0}, {1: 0, 2: 1}])
+    folder = save_assembly(root)
+    _, _, _, array = open_assembly(folder)
+    saved = zarr.open_array(str(folder / "assembled_labels.zarr"), mode="r")
+    np.testing.assert_array_equal(saved[:], array.compute())
+    assert saved.chunks == (1, 512, 512)
 
 
 def test_cancelled_assembly_is_not_published(tmp_path, monkeypatch):
