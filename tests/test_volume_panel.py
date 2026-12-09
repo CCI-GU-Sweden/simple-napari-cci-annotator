@@ -230,6 +230,31 @@ def test_assemble_and_reopen_saved_objects(panel, qtbot):
     np.testing.assert_array_equal(panel._views[-1].data.compute(), labels.data.compute())
 
 
+def test_assembly_displays_each_class_as_a_separate_layer(panel, tmp_path):
+    import zarr
+
+    folder = tmp_path / "assembly"
+    folder.mkdir()
+    volumes = []
+    for class_id, name in enumerate(("nuclei", "nucleoli")):
+        path = f"class_{class_id}_{name}.zarr"
+        zarr.create_array(store=str(folder / path), data=np.full((1, 2, 2), class_id + 1, np.uint32),
+                          chunks=(1, 2, 2), zarr_format=3)
+        volumes.append({"class_id": class_id, "class_name": name, "path": path})
+    geometry = {"units": [None, None, None], "scale": [1, 1, 1], "translate": [0, 0, 0]}
+    run = {"contract": {"volume": {"geometry": geometry}}}
+    graph = {"settings": {}, "links": [], "label_volumes": volumes,
+             "nodes": [{"z": 0, "local_id": i + 1, "object_id": i + 1,
+                        "class_id": i, "area": 4} for i in range(2)]}
+    panel._assembly_loaded((folder, (tmp_path, run, graph, None)))
+    assert [layer.metadata["class_name"] for layer in panel._views] == ["nuclei", "nucleoli"]
+    for i, layer in enumerate(panel._views):
+        assert np.all(layer.data.compute() == i + 1)
+        layer.selected_label = i + 1
+        layer.events.selected_label.emit()
+        assert f"3D object {i + 1}" in panel.details.text()
+
+
 def test_open_saved_run_restores_its_z_selection_without_model_calls(panel, qtbot):
     panel.z_start.setValue(1)
     panel.z_stop.setValue(3)

@@ -6,6 +6,7 @@ the corresponding chunked 3D label volume. Slice predictions are not modified.
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
@@ -164,14 +165,14 @@ def save_assembly(root, settings=None, *, cancelled=None, progress=None, write_p
     }
     _atomic_json(folder / "graph.json", graph)
     _check_cancelled(cancelled)
-    _write_assembled_zarr(root, folder, result, cancelled=cancelled, progress=write_progress)
+    label_volumes = _write_assembled_zarr(root, folder, result, cancelled=cancelled, progress=write_progress)
     _check_cancelled(cancelled)
     if hashlib.sha256((root / "run.json").read_bytes()).hexdigest() != run_hash:
         raise VolumeStorageError("Source run changed during assembly.")
     _atomic_json(folder / "assembly.json", {
-        "format_version": 1, "run_sha256": run_hash,
+        "format_version": 2, "run_sha256": run_hash,
         "graph_sha256": hashlib.sha256((folder / "graph.json").read_bytes()).hexdigest(),
-        "label_volume": "assembled_labels.zarr",
+        "label_volumes": label_volumes,
     })
     return folder
 
@@ -188,36 +189,60 @@ def _write_assembled_zarr(root, folder, result, *, cancelled=None, progress=None
         geometry = run["contract"]["volume"]["geometry"]
         shape = tuple(geometry["shape"])
         start = run["contract"]["volume"]["selection"]["z_range"][0]
-        target = zarr.open_array(
-            str(folder / "assembled_labels.zarr"), mode="w", zarr_format=3,
-            shape=shape, chunks=(1, min(512, shape[1]), min(512, shape[2])),
-            dtype="uint32",
-        )
-        target.attrs.update({
-            "axes": "ZYX", "scale": geometry.get("scale", [1, 1, 1]),
-            "translate": geometry.get("translate", [0, 0, 0]),
-            "units": geometry.get("units", ["pixel", "pixel", "pixel"]),
-            "description": "Assembled object IDs; zero is background. See graph.json for classes and links.",
-            "assembly_settings": asdict(result.settings),
-        })
+        names = {int(key): str(value) for key, value in run["contract"].get("classes", {}).items()}
+        for entry in run["slices"]:
+            for record in store.slice_metadata(entry["z_index"])["instances"].values():
+                names.setdefault(int(record["class_id"]), str(record["class_name"]))
+        for node in result.nodes.values():
+            names.setdefault(node.class_id, f"class {node.class_id}")
+        volumes = []
+        targets = {}
+        for class_id, name in sorted(names.items()):
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_-")[:64] or "class"
+            path = f"class_{class_id}_{slug}.zarr"
+            target = zarr.open_array(
+                str(folder / path), mode="w-", zarr_format=3,
+                shape=shape, chunks=(1, min(512, shape[1]), min(512, shape[2])),
+                dtype="uint32",
+            )
+            target.attrs.update({
+                "axes": "ZYX", "scale": geometry.get("scale", [1, 1, 1]),
+                "translate": geometry.get("translate", [0, 0, 0]),
+                "units": geometry.get("units", ["pixel", "pixel", "pixel"]),
+                "class_id": class_id, "class_name": name,
+                "description": "Assembled object IDs; zero is background. IDs are shared across class volumes; see graph.json for identities and links.",
+                "assembly_settings": asdict(result.settings),
+            })
+            volumes.append({"class_id": class_id, "class_name": name, "path": path})
+            targets[class_id] = target
         mappings = {}
         for (z, local), obj in result.object_for_node.items():
-            mappings.setdefault(z, {})[local] = obj
+            class_id = result.nodes[(z, local)].class_id
+            mappings.setdefault(z, {}).setdefault(class_id, {})[local] = obj
         for index in range(shape[0]):
             _check_cancelled(cancelled)
             z = start + index
-            mapping = mappings.get(z, {})
-            lookup = np.zeros(max(mapping, default=0) + 1, dtype=np.uint32)
-            for local, obj in mapping.items():
-                lookup[local] = obj
+            per_class = mappings.get(z, {})
+            max_local = max((local for mapping in per_class.values() for local in mapping), default=0)
+            lookups = {}
+            for class_id, mapping in per_class.items():
+                lookup = np.zeros(max_local + 1, dtype=np.uint32)
+                for local, obj in mapping.items():
+                    lookup[local] = obj
+                lookups[class_id] = lookup
             for y in range(0, shape[1], 512):
                 for x in range(0, shape[2], 512):
                     _check_cancelled(cancelled)
                     region = (slice(y, min(y + 512, shape[1])), slice(x, min(x + 512, shape[2])))
                     block = store.read_block(z, *region)
-                    target[(index, *region)] = lookup[block]
+                    for class_id, lookup in lookups.items():
+                        target = targets[class_id]
+                        labels = lookup[block]
+                        if np.any(labels):
+                            target[(index, *region)] = labels
             if progress is not None:
                 progress(index + 1, shape[0])
+        return volumes
 
 
 def open_assembly(folder, *, cancelled=None, progress=None):
@@ -227,7 +252,7 @@ def open_assembly(folder, *, cancelled=None, progress=None):
     try:
         manifest = json.loads((folder / "assembly.json").read_text(encoding="utf-8"))
         graph_bytes = (folder / "graph.json").read_bytes()
-        if (manifest["format_version"] != 1 or
+        if (manifest["format_version"] not in (1, 2) or
                 hashlib.sha256(graph_bytes).hexdigest() != manifest["graph_sha256"] or
                 hashlib.sha256((root / "run.json").read_bytes()).hexdigest() != manifest["run_sha256"]):
             raise ValueError("Assembly checksum mismatch")
@@ -255,6 +280,26 @@ def open_assembly(folder, *, cancelled=None, progress=None):
                 labels = zarr.open_array(str(folder / manifest["label_volume"]), mode="r")
                 if tuple(labels.shape) != tuple(run["contract"]["volume"]["geometry"]["shape"]) or labels.dtype != np.dtype("uint32"):
                     raise ValueError("Invalid assembled label volume")
+            if manifest["format_version"] == 2:
+                import zarr
+                volumes = manifest["label_volumes"]
+                if not isinstance(volumes, list):
+                    raise ValueError("Invalid class label volumes")
+                seen = set()
+                for volume in volumes:
+                    class_id, name, path = volume["class_id"], volume["class_name"], volume["path"]
+                    if (type(class_id) is not int or class_id in seen or not isinstance(name, str)
+                            or not isinstance(path, str) or Path(path).name != path
+                            or not path.startswith(f"class_{class_id}_") or not path.endswith(".zarr")):
+                        raise ValueError("Invalid class label volume metadata")
+                    seen.add(class_id)
+                    labels = zarr.open_array(str(folder / path), mode="r")
+                    if (tuple(labels.shape) != tuple(run["contract"]["volume"]["geometry"]["shape"])
+                            or labels.dtype != np.dtype("uint32") or labels.attrs.get("class_id") != class_id
+                            or labels.attrs.get("class_name") != name):
+                        raise ValueError("Invalid class label volume")
+                if {node["class_id"] for node in nodes} - seen:
+                    raise ValueError("Missing class label volume")
             for entry in run["slices"]:
                 if set(mappings.get(entry["z_index"], {})) != set(range(1, entry["instance_count"] + 1)):
                     raise ValueError("Assembly nodes do not match source run")
@@ -276,6 +321,8 @@ def open_assembly(folder, *, cancelled=None, progress=None):
             return output
 
         array = source.map_blocks(relabel, dtype=np.uint32, meta=np.empty((0, 0, 0), dtype=np.uint32))
+        if manifest["format_version"] == 2:
+            graph["label_volumes"] = manifest["label_volumes"]
         return root, run, graph, array
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
         raise VolumeStorageError(f"Cannot open assembly: {exc}") from exc

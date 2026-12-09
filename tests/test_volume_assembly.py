@@ -15,10 +15,12 @@ from simple_napari_cci_annotator._volume_store import VolumeMaskStore, VolumeSto
 from simple_napari_cci_annotator import _volume_assembly as assembly_module
 
 
-def make_store(tmp_path, slices, classes, *, incomplete=False):
+def make_store(tmp_path, slices, classes, *, incomplete=False, class_names=None):
     shape = (len(slices), *slices[0].shape)
     contract = {"volume": {"geometry": {"shape": list(shape)},
                            "selection": {"z_range": [7, 7 + len(slices)]}}}
+    if class_names is not None:
+        contract["classes"] = class_names
     root = tmp_path / "run"
     with VolumeMaskStore.create(root, contract) as store:
         for index, labels in enumerate(slices):
@@ -83,13 +85,23 @@ def test_saved_assembly_reopens_lazily_without_changing_source(tmp_path):
     assert folder != other
     _, _, graph, array = open_assembly(folder)
     np.testing.assert_array_equal(array.compute(), np.stack([first, second]))
-    saved = zarr.open_array(str(folder / "assembled_labels.zarr"), mode="r")
-    np.testing.assert_array_equal(saved[:], array.compute())
+    manifest = json.loads((folder / "assembly.json").read_text(encoding="utf-8"))
+    volumes = {v["class_id"]: v for v in manifest["label_volumes"]}
+    assert set(volumes) == {0, 1}
+    saved = zarr.open_array(str(folder / volumes[0]["path"]), mode="r")
+    other_class = zarr.open_array(str(folder / volumes[1]["path"]), mode="r")
+    assert saved.attrs["class_name"] == "cell"
+    assert other_class.attrs["class_name"] == "other"
+    np.testing.assert_array_equal(saved[:] + other_class[:], array.compute())
+    assert set(np.unique(saved[:])) == {0, 1}
+    assert set(np.unique(other_class[:])) == {0, 2}
     assert saved.attrs["axes"] == "ZYX"
     assert saved.attrs["assembly_settings"]["minimum_fraction"] == 0.5
     _, _, _, other_array = open_assembly(other)
-    other_saved = zarr.open_array(str(other / "assembled_labels.zarr"), mode="r")
-    np.testing.assert_array_equal(other_saved[:], other_array.compute())
+    other_manifest = json.loads((other / "assembly.json").read_text(encoding="utf-8"))
+    other_volumes = [zarr.open_array(str(other / v["path"]), mode="r")[:] for v in other_manifest["label_volumes"]]
+    other_saved = sum(other_volumes)
+    np.testing.assert_array_equal(other_saved, other_array.compute())
     assert not np.array_equal(other_saved[:], saved[:])
     assert graph["settings"]["minimum_fraction"] == 0.5
     assert len(graph["links"]) == 1
@@ -106,10 +118,39 @@ def test_legacy_graph_only_assembly_still_opens(tmp_path):
     folder = save_assembly(root)
     path = folder / "assembly.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    del manifest["label_volume"]
+    manifest["format_version"] = 1
+    del manifest["label_volumes"]
     path.write_text(json.dumps(manifest), encoding="utf-8")
     _, _, _, array = open_assembly(folder)
     np.testing.assert_array_equal(array.compute()[0], mask)
+
+
+def test_legacy_single_zarr_assembly_still_opens(tmp_path):
+    mask = np.ones((2, 2), dtype=np.uint32)
+    root = make_store(tmp_path, [mask], [{1: 0}])
+    folder = save_assembly(root)
+    path = folder / "assembly.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    zarr.create_array(store=str(folder / "assembled_labels.zarr"), data=mask[None],
+                      chunks=(1, 2, 2), zarr_format=3)
+    manifest["format_version"] = 1
+    manifest.pop("label_volumes")
+    manifest["label_volume"] = "assembled_labels.zarr"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    _, _, _, array = open_assembly(folder)
+    np.testing.assert_array_equal(array.compute()[0], mask)
+
+
+def test_configured_class_without_detections_has_empty_volume(tmp_path):
+    mask = np.ones((2, 2), dtype=np.uint32)
+    root = make_store(tmp_path, [mask], [{1: 0}], class_names={"0": "nuclei", "1": "nucleoli"})
+    folder = save_assembly(root)
+    manifest = json.loads((folder / "assembly.json").read_text(encoding="utf-8"))
+    volumes = {v["class_name"]: v for v in manifest["label_volumes"]}
+    assert set(volumes) == {"nuclei", "nucleoli"}
+    empty = zarr.open_array(str(folder / volumes["nucleoli"]["path"]), mode="r")
+    assert not np.any(empty[:])
+    open_assembly(folder)
 
 
 def test_cancellation_during_label_write_does_not_publish_assembly(tmp_path):
@@ -131,9 +172,10 @@ def test_assembled_zarr_matches_lazy_view_across_chunk_boundaries(tmp_path):
     root = make_store(tmp_path, [first, second], [{1: 0}, {1: 0, 2: 1}])
     folder = save_assembly(root)
     _, _, _, array = open_assembly(folder)
-    saved = zarr.open_array(str(folder / "assembled_labels.zarr"), mode="r")
-    np.testing.assert_array_equal(saved[:], array.compute())
-    assert saved.chunks == (1, 512, 512)
+    manifest = json.loads((folder / "assembly.json").read_text(encoding="utf-8"))
+    saved = [zarr.open_array(str(folder / v["path"]), mode="r") for v in manifest["label_volumes"]]
+    np.testing.assert_array_equal(sum(item[:] for item in saved), array.compute())
+    assert all(item.chunks == (1, 512, 512) for item in saved)
 
 
 def test_cancelled_assembly_is_not_published(tmp_path, monkeypatch):

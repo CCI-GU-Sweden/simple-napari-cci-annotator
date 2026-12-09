@@ -882,15 +882,6 @@ class VolumePanel(QWidget):
             geometry = run["contract"]["volume"]["geometry"]
             units = geometry["units"]
             kwargs = {"units": tuple(units)} if all(unit is not None for unit in units) else {}
-            layer = self.viewer.add_labels(
-                array, name=f"3D objects · {Path(folder).name}",
-                scale=tuple(geometry["scale"]), translate=tuple(geometry["translate"]),
-                axis_labels=("Z", "Y", "X"),
-                metadata={"cci_volume_display": True, "cci_volume_role": "assembly",
-                          "assembly_root": str(folder), "run_root": str(root),
-                          "assembly_settings": graph["settings"], "assembled": True}, **kwargs,
-            )
-            layer.editable = False
             objects = {}
             colors = {0: (0, 0, 0, 0), None: (0.7, 0.7, 0.7, 1)}
             for node in graph["nodes"]:
@@ -904,18 +895,39 @@ class VolumePanel(QWidget):
                 affected = {node_objects[tuple(link["source"])], node_objects[tuple(link["target"])]}
                 for obj in affected:
                     link_counts[obj][0 if link["accepted"] else 1] += 1
-            try:
-                from napari.utils.colormaps import DirectLabelColormap
-                layer.colormap = DirectLabelColormap(color_dict=colors)
-            except ImportError:
-                pass
-            try:
-                layer.events.selected_label.connect(
-                    lambda event=None: self._object_details(layer, objects, link_counts)
+            volumes = graph.get("label_volumes")
+            if volumes is None:
+                views = [(None, array)]
+            else:
+                import zarr
+                views = [(volume, da.from_zarr(zarr.open_array(str(Path(folder) / volume["path"]), mode="r")))
+                         for volume in volumes]
+            for volume, labels in views:
+                name = (f"3D objects · {volume['class_name']}" if volume is not None
+                        else f"3D objects · {Path(folder).name}")
+                layer = self.viewer.add_labels(
+                    labels, name=name,
+                    scale=tuple(geometry["scale"]), translate=tuple(geometry["translate"]),
+                    axis_labels=("Z", "Y", "X"),
+                    metadata={"cci_volume_display": True, "cci_volume_role": "assembly",
+                              "assembly_root": str(folder), "run_root": str(root),
+                              "assembly_settings": graph["settings"], "assembled": True,
+                              "class_id": volume["class_id"] if volume else None,
+                              "class_name": volume["class_name"] if volume else None}, **kwargs,
                 )
-            except AttributeError:
-                pass
-            self._views.append(layer)
+                layer.editable = False
+                try:
+                    from napari.utils.colormaps import DirectLabelColormap
+                    layer.colormap = DirectLabelColormap(color_dict=colors)
+                except ImportError:
+                    pass
+                try:
+                    layer.events.selected_label.connect(
+                        lambda event=None, current=layer: self._object_details(current, objects, link_counts)
+                    )
+                except AttributeError:
+                    pass
+                self._views.append(layer)
             accepted = sum(link["accepted"] for link in graph["links"])
             self.status.setText(f"3D: {len(objects)} objects · {accepted} links. Saved: {folder}")
             self.details.setText("3D object: select a label to inspect its slice membership.")
