@@ -29,10 +29,10 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
         )
     dtype = np.dtype(volume.source_dtype)
     percentile = settings.normalization == "percentile"
-    if percentile and (settings.filter_method != "none" or
+    if percentile and (settings.filter_method not in {"none", "median"} or
                        (not np.issubdtype(dtype, np.integer) and not np.issubdtype(dtype, np.bool_)) or
                        dtype.itemsize > 2):
-        raise ImageConversionError("Chunked percentile requires unfiltered 8- or 16-bit integer data.")
+        raise ImageConversionError("Chunked percentile requires unfiltered or median-filtered 8- or 16-bit integer data.")
     if type(chunk_xy) is not int or chunk_xy < 1:
         raise ImageConversionError("Chunk size must be a positive integer.")
     height, width = volume.geometry.shape[1:]

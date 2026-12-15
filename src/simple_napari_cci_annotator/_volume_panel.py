@@ -254,7 +254,7 @@ class VolumePanel(QWidget):
         self.chunked_inference = QCheckBox("Chunked slice inference (experimental)")
         self.chunked_inference.setToolTip(
             "Use disk-backed chunks. Supports local filters and min-max, simple-max, "
-            "fixed-range, dtype-range, or unfiltered 8/16-bit percentile normalization. Source-reader chunks, "
+            "fixed-range, dtype-range, or unfiltered/median-filtered 8/16-bit percentile normalization. Source-reader chunks, "
             "model memory and object metadata are outside the array estimate."
         )
         self.invert = QCheckBox("Invert volume intensities")

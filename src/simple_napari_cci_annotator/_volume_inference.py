@@ -104,10 +104,10 @@ class VolumeInferenceRunner:
                 )
             dtype = np.dtype(self.volume.source_dtype)
             if processing.normalization == "percentile" and (
-                processing.filter_method != "none" or dtype.kind not in "uib" or dtype.itemsize > 2
+                processing.filter_method not in {"none", "median"} or dtype.kind not in "uib" or dtype.itemsize > 2
             ):
                 raise VolumeInferenceError(
-                    "Chunked percentile requires unfiltered 8- or 16-bit integer data."
+                    "Chunked percentile requires unfiltered or median-filtered 8- or 16-bit integer data."
                 )
             # Tile arrays, chunk conversion and component buffers. This does not
             # include model, source-reader chunks, or graph/instance metadata.

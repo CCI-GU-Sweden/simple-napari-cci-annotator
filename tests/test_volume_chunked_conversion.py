@@ -70,13 +70,15 @@ def test_local_filter_halos_match_full_plane(method):
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int16])
 @pytest.mark.parametrize("lower,upper", [(1, 99), (3.2, 97.1), (0, 100)])
-def test_integer_percentile_matches_full_plane(dtype, lower, upper):
+@pytest.mark.parametrize("filter_method", ["none", "median"])
+def test_integer_percentile_matches_full_plane(dtype, lower, upper, filter_method):
     rng = np.random.default_rng(123)
     limits = np.iinfo(dtype)
     values = rng.integers(max(limits.min, -1000), min(limits.max, 3000),
                           size=(1, 29, 31), dtype=dtype)
     image = SimpleNamespace(data=values, name="source", metadata={"axes": "ZYX"})
-    settings = ImageProcessingSettings(None, None, None, None, "percentile", lower=lower, upper=upper)
+    settings = ImageProcessingSettings(None, None, None, None, "percentile", lower=lower, upper=upper,
+                                       filter_method=filter_method, filter_radius=1)
     volume = VolumeAdapter().prepare(image, settings)
     expected = volume.convert_slice(0).image
     output = np.empty(expected.data.shape, dtype=np.uint8)
