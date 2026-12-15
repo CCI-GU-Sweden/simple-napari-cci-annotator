@@ -19,9 +19,14 @@ class Predictor:
         predictions = [PredictedInstance(mask, (0, 0, mask.shape[1], mask.shape[0]), 0, 0.8)] if np.any(mask) else []
         return compose_predictions(predictions, mask.shape, classes, component_policy=component_policy)
 
+    def predict_images(self, images, settings, classes, *, component_policy="largest"):
+        return [self.predict_image(image, settings, classes, component_policy=component_policy)
+                for image in images]
+
 
 @pytest.mark.parametrize("shape", [(100, 130), (64, 64), (33, 75)])
-def test_chunked_tiles_match_existing_seam_fusion(tmp_path, shape):
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_chunked_tiles_match_existing_seam_fusion(tmp_path, shape, batch_size):
     zarr = pytest.importorskip("zarr", minversion="3")
     yy, xx = np.indices(shape)
     mask = ((xx - shape[1] // 2) ** 2 + (yy - shape[0] // 2) ** 2) < 800
@@ -33,7 +38,7 @@ def test_chunked_tiles_match_existing_seam_fusion(tmp_path, shape):
     output = zarr.create_array(store=str(tmp_path / "labels.zarr"), shape=padded,
                                chunks=(core, core), dtype="uint32", zarr_format=3)
     predictor = Predictor()
-    registry, metadata = predict_tiles_to_chunks(rgb, output, predictor, settings, {0: "Cell"})
+    registry, metadata = predict_tiles_to_chunks(rgb, output, predictor, settings, {0: "Cell"}, batch_size=batch_size)
     temporary = output[:]
     assert np.any(temporary), (registry.completed, list(registry.records))
     equivalences, _, _ = _seam_equivalences(temporary, core, registry.records)

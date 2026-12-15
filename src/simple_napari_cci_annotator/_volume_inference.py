@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import time
+from datetime import datetime, timezone
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ class VolumeInferenceSettings:
     component_policy: str = "preserve"
     memory_budget_bytes: int = 1024**3
     chunked: bool = False
+    tile_batch_size: int = 1
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,10 @@ class VolumeInferenceRunner:
             raise VolumeInferenceError("Slice instance IDs exceed uint32 capacity.")
         if type(settings.chunked) is not bool:
             raise VolumeInferenceError("Chunked mode must be true or false.")
+        if type(settings.tile_batch_size) is not int or not 1 <= settings.tile_batch_size <= 64:
+            raise VolumeInferenceError("Tile batch size must be between 1 and 64.")
+        if settings.tile_batch_size > 1 and not settings.chunked:
+            raise VolumeInferenceError("Tile batching requires chunked slice inference.")
         from ._volume_zarr import _require_zarr
 
         _require_zarr()
@@ -111,7 +118,8 @@ class VolumeInferenceRunner:
                 )
             # Tile arrays, chunk conversion and component buffers. This does not
             # include model, source-reader chunks, or graph/instance metadata.
-            estimate = inference.tile_size**2 * 256 + 512**2 * 192 + max(height, width) * 32
+            estimate = (inference.tile_size**2 * (256 + 16 * (settings.tile_batch_size - 1))
+                        + 512**2 * 192 + max(height, width) * 32)
         else:
             # Conservative full-plane estimate. Model memory is additional.
             area = rows * columns * core**2 if tiled else height * width
@@ -199,12 +207,36 @@ class VolumeInferenceRunner:
                     from ._volume_chunked_pipeline import predict_chunked_slice
 
                     report(store.completed_count, f"Converting source Z={z_index} in chunks")
+                    tile_start = None
+                    last_log = 0.0
+
+                    def chunk_progress(current, count, text):
+                        nonlocal tile_start, last_log
+                        if text == "Predicting tiles":
+                            tile_start = time.monotonic()
+                            last_log = tile_start
+                        if text.startswith("Predicted tile") or text.startswith("All tiles predicted"):
+                            now = time.monotonic()
+                            if tile_start is None:
+                                tile_start = now
+                            elapsed = now - tile_start
+                            if elapsed > 0 and current > 0:
+                                rate = current / elapsed
+                                text += f" · {rate:.2f} tiles/s"
+                                if now - last_log >= 10 or current == count:
+                                    log_path = root / "tile_speed.csv"
+                                    new_log = not log_path.exists()
+                                    with log_path.open("a", encoding="utf-8") as log:
+                                        if new_log:
+                                            log.write("timestamp_utc,z_index,tiles_completed,total_tiles,tiles_per_second,batch_size\n")
+                                        log.write(f"{datetime.now(timezone.utc).isoformat()},{z_index},{current},{count},{rate:.4f},{self.settings.tile_batch_size}\n")
+                                    last_log = now
+                        report(store.completed_count, f"Z={z_index} · {current}/{count} · {text}")
+
                     predict_chunked_slice(
                         self.volume, z_index, self.predictor, self.classes,
                         self.settings, store, cancelled=cancelled,
-                        progress=lambda current, count, text: report(
-                            store.completed_count, f"Z={z_index} · {current}/{count} tiles · {text}"
-                        ),
+                        progress=chunk_progress,
                     )
                     report(store.completed_count, f"Stored source Z={z_index}")
                     continue

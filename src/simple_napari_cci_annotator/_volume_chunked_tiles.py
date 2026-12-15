@@ -4,6 +4,7 @@ The returned IDs still require seam fusion and connected-component assembly;
 this module is not yet connected to the volume inference runner.
 """
 
+import dask
 import dask.array as da
 import numpy as np
 
@@ -13,9 +14,14 @@ from ._tiled_inference import InferenceCancelled, InferenceError
 
 
 def predict_tiles_to_chunks(image, output, predictor, settings, classes, *,
-                            component_policy="preserve", cancelled=None, progress=None):
+                            component_policy="preserve", cancelled=None, progress=None,
+                            batch_size=1):
     """Run one halo tile at a time, writing unmerged tile IDs to ``output``."""
     settings.validate()
+    if type(batch_size) is not int or not 1 <= batch_size <= 64:
+        raise InferenceError("Tile batch size must be between 1 and 64.")
+    if batch_size > 1 and not callable(getattr(predictor, "predict_images", None)):
+        raise InferenceError("The selected predictor does not support tile batching.")
     if component_policy not in {"largest", "preserve"}:
         raise InferenceError("Component policy must be largest or preserve.")
     if len(image.shape) != 3 or image.shape[2] != 3 or np.dtype(image.dtype) != np.dtype("uint8"):
@@ -39,13 +45,10 @@ def predict_tiles_to_chunks(image, output, predictor, settings, classes, *,
                         mode="reflect" if height > 1 and width > 1 else "edge")
     source = source.rechunk((core, core, 3))
 
-    def predict(block, block_id=None):
+    def store_result(result, row, column):
         if cancelled is not None and cancelled():
             raise InferenceCancelled("Chunked tile inference cancelled.")
-        row, column = (block_id or (0, 0, 0))[:2]
         tile_id = int(row) * columns + int(column)
-        kwargs = {"component_policy": component_policy} if component_policy != "largest" else {}
-        result = predictor.predict_image(np.asarray(block), settings, dict(classes), **kwargs)
         mask = np.asarray(result.mask, dtype=np.uint32)
         if int(mask.max(initial=0)) > settings.max_detections:
             raise InferenceError(f"Tile {tile_id} returned more than max detections.")
@@ -63,23 +66,39 @@ def predict_tiles_to_chunks(image, output, predictor, settings, classes, *,
                 area=0, lineage=(identifier,),
             )
         registry.store(tile_id, records, result.cleanup)
-        return lut[mask][..., np.newaxis]
+        return lut[mask]
 
-    mapped = da.map_overlap(
-        predict, source, depth={0: settings.overlap, 1: settings.overlap, 2: 0},
-        boundary={0: "reflect", 1: "reflect", 2: "none"}, trim=True,
-        chunks=(core, core, 1), dtype=np.uint32,
-        meta=np.empty((0, 0, 0), dtype=np.uint32), allow_rechunk=False,
+    expanded = da.overlap.overlap(
+        source, depth={0: settings.overlap, 1: settings.overlap, 2: 0},
+        boundary={0: "reflect", 1: "reflect", 2: "none"}, allow_rechunk=False,
     )
-    # A bounded chunk at a time also avoids Dask sharing a mutable Zarr target
-    # between tasks and permits cancellation between writes.
-    labels = mapped[:, :, 0]
-    for row in range(rows):
-        for column in range(columns):
+    if progress is not None:
+        progress(0, count, "Predicting tiles")
+    read_group_size = max(16, batch_size)
+    for start in range(0, count, read_group_size):
+        if cancelled is not None and cancelled():
+            raise InferenceCancelled("Chunked tile inference cancelled.")
+        positions = [divmod(i, columns) for i in range(start, min(start + read_group_size, count))]
+        blocks = dask.compute(*(expanded.blocks[row, column, 0] for row, column in positions),
+                              scheduler="single-threaded")
+        for offset in range(0, len(blocks), batch_size):
             if cancelled is not None and cancelled():
                 raise InferenceCancelled("Chunked tile inference cancelled.")
-            y, x = row * core, column * core
-            output[y:y + core, x:x + core] = labels.blocks[row, column].compute(scheduler="single-threaded")
+            batch = blocks[offset:offset + batch_size]
+            batch_positions = positions[offset:offset + batch_size]
+            kwargs = {"component_policy": component_policy} if component_policy != "largest" else {}
+            if len(batch) > 1:
+                results = predictor.predict_images(batch, settings, dict(classes), **kwargs)
+            else:
+                results = [predictor.predict_image(batch[0], settings, dict(classes), **kwargs)]
+            if len(results) != len(batch_positions):
+                raise InferenceError("Predictor returned an unexpected number of tile results.")
+            for (row, column), result in zip(batch_positions, results, strict=True):
+                block = store_result(result, row, column)
+                block = block[settings.overlap:settings.overlap + core,
+                              settings.overlap:settings.overlap + core]
+                y, x = row * core, column * core
+                output[y:y + core, x:x + core] = block
     if cancelled is not None and cancelled():
         raise InferenceCancelled("Chunked tile inference cancelled.")
     return registry, {"core_size": core, "grid": [rows, columns],

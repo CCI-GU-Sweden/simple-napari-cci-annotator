@@ -252,6 +252,10 @@ class VolumePanel(QWidget):
         self.memory_mb.setRange(16, 65536)
         self.memory_mb.setValue(1024)
         self.chunked_inference = QCheckBox("Chunked slice inference (experimental)")
+        self.tile_batch_size = QSpinBox()
+        self.tile_batch_size.setRange(1, 64)
+        self.tile_batch_size.setValue(1)
+        self.tile_batch_size.setToolTip("Number of tiles per model call for chunked inference. Larger batches need more GPU memory; start with 1 or 2 and increase gradually.")
         self.chunked_inference.setToolTip(
             "Use disk-backed chunks. Supports local filters and min-max, simple-max, "
             "fixed-range, dtype-range, or unfiltered/median-filtered 8/16-bit percentile normalization. Source-reader chunks, "
@@ -319,6 +323,7 @@ class VolumePanel(QWidget):
         form.addRow("Component cleanup", self.policy)
         form.addRow("Array memory budget (MiB)", self.memory_mb)
         form.addRow(self.chunked_inference)
+        form.addRow("Tile batch size (chunked)", self.tile_batch_size)
         form.addRow(self.invert)
         output_row = QHBoxLayout()
         output_row.addWidget(self.output_input)
@@ -499,6 +504,7 @@ class VolumePanel(QWidget):
             self.source_combo, *self.axis_combos.values(), self.fixed_widget,
             self.z_start, self.z_stop, self.preview_z, self.memory_mb, self.policy,
             self.chunked_inference,
+            self.tile_batch_size,
             self.invert, self.output_input, self.output_button, self.run_input,
             self.allow_partial,
             self.link_pixels, self.link_fraction, self.link_iou,
@@ -675,6 +681,7 @@ class VolumePanel(QWidget):
                     self.host._inference_settings(), component_policy=self.policy.currentData(),
                     memory_budget_bytes=self.memory_mb.value() * 1024**2,
                     chunked=self.chunked_inference.isChecked(),
+                    tile_batch_size=self.tile_batch_size.value(),
                 ),
             )
             runner.validate()

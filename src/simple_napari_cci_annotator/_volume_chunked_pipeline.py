@@ -42,7 +42,7 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
             registry, tile_info = predict_tiles_to_chunks(
                 rgb, temporary, predictor, inference, classes,
                 component_policy=settings.component_policy, cancelled=cancelled,
-                progress=progress,
+                progress=progress, batch_size=settings.tile_batch_size,
             )
             if progress is not None:
                 progress(0, 1, "Fusing tile seams")
