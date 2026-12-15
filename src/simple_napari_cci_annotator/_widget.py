@@ -98,6 +98,7 @@ from ._training_crop import (
 from ._training_worker import TrainingWorker
 from ._yolo_inference import YoloDetectionModel, available_devices
 from ._yolo_segmentation import YoloSegmentationModel
+from ._volume_panel import VolumePanel
 
 
 class CollapsibleSection(QWidget):
@@ -164,6 +165,9 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._annotation_image_layer = None
         self._last_source_image_layer = None
         self._converted_image: ConvertedImage | None = None
+        self._annotation_deferred = False
+        self._deferred_layer_states = []
+        self._deferred_source = None
         self._current_sample_id: str | None = None
         self._annotation_dirty = False
         self._annotation_invalid_indices: tuple[int, ...] = ()
@@ -268,7 +272,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._normalization_combo = QComboBox()
         self._normalization_combo.setToolTip(
             "Scaling is applied independently to each selected channel of the current "
-            "2D plane. Preview it before the first save; it then locks for the project."
+            "2D plane. Preview it before confirming the first training crop."
         )
         for method, display_name in NORMALIZATION_METHODS.items():
             self._normalization_combo.addItem(display_name, method)
@@ -322,7 +326,8 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._class_counts_label = QLabel("Class counts: unavailable")
         self._class_counts_label.setWordWrap(True)
 
-        self._reload_labels_button = QPushButton("Reload Labels")
+        self._reload_labels_button = QPushButton("Load / Reload Annotation")
+        self._reload_labels_button.setToolTip("Load or create an editable annotation for the current plane.")
         self._reload_labels_button.clicked.connect(self._on_reload_labels)
         self._save_annotation_button = QPushButton("Save Converted Image + BBoxes")
         self._new_instance_button = QPushButton("New Mask Instance")
@@ -378,8 +383,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._instance_details_label = QLabel("Selected instance: unavailable")
         self._instance_details_label.setWordWrap(True)
         self._save_annotation_button.clicked.connect(self._on_save_annotation)
-        self._validate_project_button = QPushButton("Validate Project")
-        self._validate_project_button.clicked.connect(self._on_validate_project)
 
         self._review_sample_combo = QComboBox()
         self._review_sample_combo.setToolTip(
@@ -457,7 +460,8 @@ class SimpleCciAnnotatorQWidget(QWidget):
         )
         self._overlap_percent_spin = QDoubleSpinBox()
         self._overlap_percent_spin.setRange(0.0, 90.0)
-        self._overlap_percent_spin.setDecimals(1)
+        # Preserve a saved pixel overlap when converting it to a percentage.
+        self._overlap_percent_spin.setDecimals(4)
         self._overlap_percent_spin.setSuffix(" %")
         self._overlap_percent_spin.setValue(20.0)
         self._overlap_percent_spin.setToolTip(
@@ -506,25 +510,27 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._patch_size_combo.addItem("512 × 512", 512)
         self._patch_size_combo.setToolTip(
             "Fixed size of every canonical training sample. It locks after the "
-            "first sample is saved."
+            "first crop is confirmed."
         )
         self._patch_size_combo.currentIndexChanged.connect(
             self._on_patch_size_changed
         )
         self._patch_contract_label = QLabel(
-            "Training patch size is not locked until the first crop is saved."
+            "Training patch size locks when the first crop is confirmed."
         )
         self._patch_contract_label.setWordWrap(True)
         self._select_crop_button = QPushButton("Select Training Crop")
         self._select_crop_button.clicked.connect(self._on_select_training_crop)
         self._create_crop_button = QPushButton("Create / Refresh Crop")
         self._create_crop_button.clicked.connect(self._on_create_training_crop)
+        self._crop_availability_label = QLabel()
+        self._crop_availability_label.setWordWrap(True)
         self._save_crop_button = QPushButton("Add Crop + Corrections")
         self._save_crop_button.clicked.connect(self._on_save_training_crop)
         self._return_crop_button = QPushButton("Return to Source")
         self._return_crop_button.clicked.connect(self._on_return_to_source)
         self._crop_status_label = QLabel(
-            "Crop: run inference, then place a crop over a failure location."
+            "Crop: select a region to annotate or correct."
         )
         self._crop_status_label.setWordWrap(True)
 
@@ -701,7 +707,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
         annotation_layout.addWidget(self._class_counts_label)
         annotation_layout.addWidget(self._label_status_label)
         annotation_layout.addLayout(annotation_buttons)
-        annotation_layout.addWidget(self._validate_project_button)
         self._annotation_section = CollapsibleSection(
             "Image and annotations",
             annotation_layout,
@@ -802,6 +807,14 @@ class SimpleCciAnnotatorQWidget(QWidget):
             "Batch image prediction", batch_layout, expanded=False
         )
 
+        self._volume_panel = VolumePanel(self)
+        self._volume_panel.busy_changed.connect(self._update_action_state)
+        volume_layout = QVBoxLayout()
+        volume_layout.addWidget(self._volume_panel)
+        self._volume_section = CollapsibleSection(
+            "3D inference and assembly", volume_layout, expanded=False
+        )
+
         crop_form = QFormLayout()
         crop_form.addRow("Training patch", self._patch_size_combo)
         crop_buttons = QHBoxLayout()
@@ -814,6 +827,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         crop_layout.addLayout(crop_form)
         crop_layout.addWidget(self._patch_contract_label)
         crop_layout.addLayout(crop_buttons)
+        crop_layout.addWidget(self._crop_availability_label)
         crop_layout.addLayout(crop_save_buttons)
         crop_layout.addWidget(self._crop_status_label)
         self._crop_section = CollapsibleSection(
@@ -868,6 +882,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         content_layout.addWidget(self._annotation_section)
         content_layout.addWidget(self._review_section)
         content_layout.addWidget(self._inference_section)
+        content_layout.addWidget(self._volume_section)
         content_layout.addWidget(self._batch_section)
         content_layout.addWidget(self._crop_section)
         content_layout.addWidget(self._retrain_section)
@@ -1073,6 +1088,9 @@ class SimpleCciAnnotatorQWidget(QWidget):
         if previous_grid is not None:
             self.napari_viewer.layers.remove(previous_grid)
         self._annotation_image_layer = None
+        self._annotation_deferred = False
+        self._deferred_layer_states = []
+        self._deferred_source = None
         self._annotation_invalid_indices = ()
         self._project = project
         self._annotation_io = AnnotationIO(project) if project.config.task == "detect" else None
@@ -1104,7 +1122,10 @@ class SimpleCciAnnotatorQWidget(QWidget):
         if self._is_source_image_layer(active):
             self._last_source_image_layer = active
             self._configure_image_controls(active)
-            self._load_annotations_for_image(active, force=True)
+            if self._is_stack_source(active):
+                self._begin_stack_browsing(active)
+            else:
+                self._load_annotations_for_image(active, force=True)
 
     def _active_layer(self):
         try:
@@ -1125,6 +1146,9 @@ class SimpleCciAnnotatorQWidget(QWidget):
         return layer is not None and layer.__class__.__name__.lower().endswith("labels")
 
     def _on_active_layer_changed(self, event=None) -> None:
+        if self._volume_panel.busy:
+            self._update_action_state()
+            return
         active = self._active_layer()
         if self._is_annotation_review_image(active):
             self._load_annotations_for_image(active)
@@ -1140,10 +1164,17 @@ class SimpleCciAnnotatorQWidget(QWidget):
                     remove_selection=True, restore_sources=True
                 )
             self._configure_image_controls(active)
-            self._load_annotations_for_image(active)
+            if self._is_stack_source(active):
+                self._begin_stack_browsing(active)
+            else:
+                self._load_annotations_for_image(active)
         self._update_action_state()
 
     def _on_current_step_changed(self, event=None) -> None:
+        if self._volume_panel.busy or (
+            getattr(self._active_layer(), "metadata", {}) or {}
+        ).get("cci_volume_display"):
+            return
         image_layer = self._annotation_image_layer
         if image_layer is None or (
             self._annotation_io is None and self._segmentation_io is None
@@ -1155,7 +1186,66 @@ class SimpleCciAnnotatorQWidget(QWidget):
             self._close_crop_session(
                 remove_selection=True, restore_sources=True
             )
-        self._load_annotations_for_image(image_layer)
+        if self._is_stack_source(image_layer):
+            self._begin_stack_browsing(image_layer)
+        else:
+            self._load_annotations_for_image(image_layer)
+
+    def _is_stack_source(self, image_layer) -> bool:
+        try:
+            settings = self._effective_processing_settings()
+            return len(image_layer.data.shape) - 2 - int(settings.channel_axis is not None) > 0
+        except (AttributeError, ValueError):
+            return False
+
+    def _begin_stack_browsing(self, image_layer) -> None:
+        """Keep old annotations out of the way until a plane is requested."""
+        same_plane = False
+        previous_source = self._deferred_source if self._annotation_deferred else self._annotation_image_layer
+        if previous_source is image_layer and self._converted_image is not None:
+            try:
+                same_plane = self._image_adapter.plane_selection(
+                    image_layer, self.napari_viewer, self._effective_processing_settings()
+                ) == self._converted_image.plane
+            except ValueError:
+                pass
+        if same_plane:
+            if self._annotation_deferred:
+                for layer, visible, editable in self._deferred_layer_states:
+                    if any(layer is item for item in self.napari_viewer.layers):
+                        layer.visible = visible
+                        if editable is not None:
+                            layer.editable = editable
+                self._deferred_layer_states = []
+                self._deferred_source = None
+                self._annotation_deferred = False
+                self._update_action_state()
+            return
+        if self._annotation_deferred and self._annotation_image_layer is image_layer:
+            return
+        if not self._annotation_deferred:
+            self._deferred_source = self._annotation_image_layer
+            if self._annotation_dirty:
+                if self._resolve_unsaved_changes():
+                    # A discard must not resurrect the previous layer when the
+                    # user returns; saved edits can be explicitly reloaded.
+                    self._deferred_source = None
+            self._deferred_layer_states = []
+            for layer in (self._annotation_layer(), self._segmentation_layer()):
+                if layer is not None:
+                    self._deferred_layer_states.append(
+                        (layer, getattr(layer, "visible", True), getattr(layer, "editable", None))
+                    )
+                    layer.visible = False
+                    if hasattr(layer, "editable"):
+                        layer.editable = False
+            self._annotation_deferred = True
+        if not self._annotation_dirty:
+            self._annotation_image_layer = image_layer
+        self._label_status_label.setText(
+            "Browsing volume: use Load / Reload Annotation to edit the current plane."
+        )
+        self._update_action_state()
 
     def _on_layers_changed(self, event=None) -> None:
         if self._annotation_image_layer is not None:
@@ -1187,6 +1277,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
             metadata.get("cci_rgb_preview")
             or metadata.get("cci_training_crop")
             or metadata.get("cci_annotation_review")
+            or metadata.get("cci_volume_display")
         )
 
     @classmethod
@@ -1267,6 +1358,27 @@ class SimpleCciAnnotatorQWidget(QWidget):
         return sample_id
 
     def _load_annotations_for_image(self, image_layer, *, force: bool = False) -> None:
+        # Napari selects newly added layers. Keep an explicitly selected source
+        # selected when creating its annotation, so Delete targets the image.
+        preserve_selection = self._active_layer() is image_layer
+        try:
+            self._load_annotations_for_image_impl(image_layer, force=force)
+            if (self._annotation_deferred and self._converted_image is not None and
+                    self._annotation_image_layer is image_layer and
+                    self._current_sample_id == self._image_stem(image_layer)):
+                self._annotation_deferred = False
+                self._deferred_layer_states = []
+                self._deferred_source = None
+                self._update_action_state()
+        finally:
+            if preserve_selection:
+                active = self._active_layer()
+                if (active is not image_layer and
+                        (active is self._annotation_layer() or active is self._segmentation_layer()) and
+                        any(image_layer is item for item in self.napari_viewer.layers)):
+                    self.napari_viewer.layers.selection.active = image_layer
+
+    def _load_annotations_for_image_impl(self, image_layer, *, force: bool = False) -> None:
         if self._project is not None and self._project.config.task == "segment":
             self._load_segmentation_for_image(image_layer, force=force)
             return
@@ -1420,6 +1532,9 @@ class SimpleCciAnnotatorQWidget(QWidget):
             },
         )
         self._segment_instances = instances
+        if pair is None and self._crop_bounds is None:
+            self._segmentation_errors = ()
+            self._segmentation_invalid_ids = ()
         self._apply_instance_colors(labels)
         try:
             labels.events.data.connect(self._on_labels_data_changed)
@@ -1449,7 +1564,9 @@ class SimpleCciAnnotatorQWidget(QWidget):
             self._save_annotation_button.setText(
                 "Use Training Crop to Save Corrections"
             )
-        self._refresh_segmentation_validation()
+        # A newly created empty mask needs no full-image validation scans.
+        if pair is not None or self._crop_bounds is not None:
+            self._refresh_segmentation_validation()
         self._update_class_counts()
         self._on_selected_instance_changed()
         self._update_action_state()
@@ -2183,6 +2300,14 @@ class SimpleCciAnnotatorQWidget(QWidget):
             self._show_error("Select an image layer first.")
             return
         self._load_annotations_for_image(image_layer, force=True)
+        annotation = (self._segmentation_layer() if self._project.config.task == "segment"
+                      else self._annotation_layer())
+        if (annotation is not None and self._converted_image is not None and
+                self._annotation_image_layer is image_layer and
+                self._current_sample_id == self._image_stem(image_layer)):
+            self._annotation_deferred = False
+            self._deferred_layer_states = []
+            self._update_action_state()
 
     def _on_save_annotation(self) -> None:
         if self._project is not None and self._project.config.task == "segment":
@@ -2510,6 +2635,13 @@ class SimpleCciAnnotatorQWidget(QWidget):
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self._volume_panel.busy:
+            self._volume_panel.cancel()
+            self._volume_panel.status.setText(
+                "3D: cancellation requested. Close again after it stops."
+            )
+            event.ignore()
+            return
         if self._batch_worker is not None and self._batch_worker.isRunning():
             self._batch_worker.request_cancel()
             self._batch_status_label.setText(
@@ -2676,7 +2808,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         else:
             self._locked_processing_settings = None
             self._processing_lock_label.setText(
-                "Image conversion will lock after the first converted image is saved."
+                "Image conversion will lock when you confirm the first training crop."
             )
 
         image_layer = self._image_for_annotation()
@@ -2798,7 +2930,10 @@ class SimpleCciAnnotatorQWidget(QWidget):
         image_layer = self._image_for_annotation()
         if self._is_source_image_layer(image_layer):
             self._update_plane_status(image_layer)
-            self._load_annotations_for_image(image_layer)
+            if self._is_stack_source(image_layer):
+                self._begin_stack_browsing(image_layer)
+            else:
+                self._load_annotations_for_image(image_layer)
 
     def _on_normalization_changed(self, index=None) -> None:
         method = self._normalization_combo.currentData()
@@ -2914,6 +3049,14 @@ class SimpleCciAnnotatorQWidget(QWidget):
 
     def _convert_current_image(self, image_layer) -> ConvertedImage:
         settings = self._effective_processing_settings()
+        source_metadata = getattr(image_layer, "metadata", {}) or {}
+        if (source_metadata.get("cci_zarr_source") and source_metadata.get("axes") == "ZYXC"
+                and settings.channel_axis != 3):
+            raise ImageConversionError(
+                "This Zarr copy has its channel axis at 3. The current project "
+                "uses a different channel-axis setting; use 3D inference, or a "
+                "project configured for channel axis 3."
+            )
         if self._is_annotation_review_image(image_layer):
             data = np.asarray(image_layer.data)
             if data.dtype != np.uint8 or data.ndim != 3 or data.shape[2] != 3:
@@ -3079,7 +3222,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         else:
             self._patch_contract_label.setText(
                 f"Proposed contract: {size}×{size}, padding value "
-                f"{contract['padding_value']} · locks after first save"
+                f"{contract['padding_value']} · locks when the first crop is confirmed"
             )
 
     def _on_patch_size_changed(self, index: int = -1) -> None:
@@ -3096,7 +3239,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
         )
         self._patch_contract_label.setText(
             f"Proposed contract: {size}×{size}, padding value "
-            f"{padding_value} · locks after first save"
+            f"{padding_value} · locks when the first crop is confirmed"
         )
         selection = self._get_layer_by_name(self.CROP_SELECTION_LAYER_NAME)
         if selection is not None and self._crop_bounds is None:
@@ -3119,18 +3262,22 @@ class SimpleCciAnnotatorQWidget(QWidget):
         if not self._is_source_image_layer(image_layer):
             self._show_error("Select a source image layer first.")
             return
-        if (
+        if self._annotation_deferred or (
             self._project.config.task == "segment"
             and not self._segmentation_matches_image(image_layer)
         ):
-            self._show_error(
-                "Load the matching image and instance mask before selecting a crop."
-            )
-            return
+            self._load_annotations_for_image(image_layer, force=True)
+            if self._annotation_deferred or (
+                self._project.config.task == "segment"
+                and not self._segmentation_matches_image(image_layer)
+            ):
+                return
         try:
             converted = self._convert_current_image(image_layer)
         except ImageConversionError as exc:
             self._show_error(f"Could not prepare training crop:\n{exc}")
+            return
+        if not self._confirm_crop_settings(converted):
             return
         height, width = converted.data.shape[:2]
         center_y, center_x = self._current_view_center(
@@ -3170,6 +3317,47 @@ class SimpleCciAnnotatorQWidget(QWidget):
             "Create / Refresh Crop."
         )
         self._update_action_state()
+
+    def _confirm_crop_settings(self, converted: ConvertedImage) -> bool:
+        project = self._project
+        if project is None:
+            return False
+        if project.config.image_processing.get("locked") and project.config.training_patch.get("locked"):
+            return True
+        settings = converted.settings
+        channels = ("Grayscale" if settings.channel_axis is None else
+                    f"axis {settings.channel_axis}, RGB channels {settings.rgb_channels}")
+        normalization = settings.normalization
+        if settings.lower is not None and settings.upper is not None:
+            normalization += f" ({settings.lower:g} to {settings.upper:g})"
+        image_filter = settings.filter_method
+        if settings.filter_method != "none":
+            image_filter += f" (radius {settings.filter_radius})"
+        size = self._training_patch_size()
+        response = QMessageBox.question(
+            self, "Confirm project settings",
+            f"Lock these settings for this project?\n\n"
+            f"Channels: {channels}\nFilter: {image_filter}\n"
+            f"Normalization: {normalization} (per plane and channel)\n"
+            f"Output: RGB {settings.output_dtype}\nTraining patch: {size} × {size}\n\n"
+            "These settings cannot be changed after confirmation.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if response != QMessageBox.Yes:
+            return False
+        try:
+            project.lock_crop_settings(
+                settings.to_mapping(), size,
+                padding_value=int(project.config.training_patch["padding_value"]),
+            )
+        except (ProjectError, ImageConversionError, OSError) as exc:
+            self._show_error(f"Could not lock project settings:\n{exc}")
+            return False
+        self._apply_project_processing_settings()
+        self._apply_project_patch_settings()
+        self._update_project_status()
+        self._update_action_state()
+        return True
 
     def _on_create_training_crop(self) -> None:
         if self._project is None:
@@ -3955,12 +4143,15 @@ class SimpleCciAnnotatorQWidget(QWidget):
             return
         if not self._resolve_unsaved_changes():
             return
+        if self._annotation_deferred:
+            self._annotation_image_layer = image_layer
         existing = (
             self._segmentation_layer()
             if self._project.config.task == "segment"
             else self._annotation_layer()
         )
-        if existing is not None and len(getattr(existing, "data", ())) > 0:
+        if (not self._annotation_deferred and existing is not None and
+                len(getattr(existing, "data", ())) > 0):
             response = QMessageBox.warning(
                 self,
                 "Replace annotations",
@@ -4291,6 +4482,8 @@ class SimpleCciAnnotatorQWidget(QWidget):
                 "Inference: result discarded because the active Z/T plane changed"
             )
             return
+        self._annotation_deferred = False
+        self._deferred_layer_states = []
         assert self._project is not None
         unknown = sorted(
             {item.class_id for item in result} - set(self._project.config.classes)
@@ -4404,6 +4597,8 @@ class SimpleCciAnnotatorQWidget(QWidget):
                 "Inference: result discarded because the active Z/T plane changed"
             )
             return
+        self._annotation_deferred = False
+        self._deferred_layer_states = []
         phase_started = perf_counter()
         existing = self._segmentation_layer()
         if existing is not None:
@@ -4876,33 +5071,14 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._training_worker = None
         self._update_action_state()
 
-    def _on_validate_project(self) -> None:
-        if self._annotation_io is None:
-            self._show_error("Create or open a project first.")
-            return
-        report = self._annotation_io.validate_project()
-        summary = (
-            f"Images: {report.image_count}\nLabels: {report.label_count}\n"
-            f"Pairs: {report.paired_count}\nBoxes: {report.box_count}"
-        )
-        if report.is_valid:
-            self._show_info("Project validation passed.\n\n" + summary)
-        else:
-            details = "\n".join(f"• {error}" for error in report.errors[:20])
-            if len(report.errors) > 20:
-                details += f"\n• … and {len(report.errors) - 20} more"
-            self._show_error(
-                "Project validation failed.\n\n" + summary + "\n\n" + details
-            )
-
     def _update_action_state(self) -> None:
         has_project = self._project is not None
         is_segment = bool(has_project and self._project.config.task == "segment")
         image_layer = self._image_for_annotation()
         has_image = self._is_image_layer(image_layer)
-        has_shapes = self._annotation_layer() is not None
-        has_mask = self._editable_segmentation_layer() is not None
-        has_editable_shapes = self._editable_bbox_layer() is not None
+        has_shapes = self._annotation_layer() is not None and not self._annotation_deferred
+        has_mask = self._editable_segmentation_layer() is not None and not self._annotation_deferred
+        has_editable_shapes = self._editable_bbox_layer() is not None and not self._annotation_deferred
         has_crop = self._crop_bounds is not None
         has_crop_selection = (
             self._get_layer_by_name(self.CROP_SELECTION_LAYER_NAME) is not None
@@ -4921,7 +5097,13 @@ class SimpleCciAnnotatorQWidget(QWidget):
             and self._training_worker.isRunning()
         )
         batch_running = self._batch_worker is not None
-        running = inference_running or training_running or batch_running
+        running = (
+            inference_running or training_running or batch_running
+            or self._volume_panel.busy
+        )
+        self._volume_panel.update_context(
+            external_busy=inference_running or training_running or batch_running or has_crop
+        )
         self._new_project_button.setEnabled(not running and not has_crop)
         self._new_project_task_combo.setEnabled(not running and not has_crop)
         self._open_project_button.setEnabled(not running and not has_crop)
@@ -4957,9 +5139,6 @@ class SimpleCciAnnotatorQWidget(QWidget):
             )
         else:
             self._save_annotation_button.setToolTip("")
-        self._validate_project_button.setEnabled(
-            has_project and not is_segment and not running
-        )
         self._preview_button.setEnabled(
             has_project and has_image and not running and not has_crop
         )
@@ -5007,11 +5186,25 @@ class SimpleCciAnnotatorQWidget(QWidget):
         self._patch_size_combo.setEnabled(
             has_project and not patch_locked and not running and not has_crop
         )
-        self._select_crop_button.setEnabled(
-            has_project and has_image and not running
-        )
+        can_select_crop = has_project and self._is_source_image_layer(image_layer) and not running
+        self._select_crop_button.setEnabled(can_select_crop)
+        reason = ("Create or open a project first." if not has_project else
+                  "Select a source image layer first." if not self._is_source_image_layer(image_layer) else
+                  "Wait for the current operation to finish." if running else
+                  "Select a crop; the current plane's annotation is loaded automatically.")
+        self._select_crop_button.setToolTip(reason)
         self._create_crop_button.setEnabled(
             has_project and has_crop_selection and not running
+        )
+        self._create_crop_button.setToolTip(
+            "Wait for the current operation to finish." if running else
+            "Create or open a project first." if not has_project else
+            "Select a training crop first." if not has_crop_selection else
+            "Create or refresh the selected crop."
+        )
+        self._crop_availability_label.setText(
+            reason if not can_select_crop else
+            "Select a training crop first." if not has_crop_selection else ""
         )
         self._save_crop_button.setEnabled(
             has_crop
@@ -5060,6 +5253,7 @@ class SimpleCciAnnotatorQWidget(QWidget):
             and not has_crop
             and not running
             and self._is_labels_layer(active_mask)
+            and not (getattr(active_mask, "metadata", {}) or {}).get("cci_volume_display")
             and active_mask is not self._segmentation_layer()
         )
         self._new_instance_button.setEnabled(is_segment and has_mask and not running)

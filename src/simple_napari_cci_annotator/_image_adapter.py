@@ -226,6 +226,9 @@ class ImageAdapter:
             if label.strip().lower() in {"c", "ch", "channel", "channels"}:
                 return axis
 
+        if any(label.strip().lower() in {"z", "depth"} for label in labels):
+            return None
+
         rgb = bool(getattr(image_layer, "rgb", False))
         if len(shape) >= 3 and shape[-1] in {3, 4} and rgb:
             return len(shape) - 1
@@ -302,9 +305,54 @@ class ImageAdapter:
         base_stem: str | None = None,
         invert: bool = False,
     ) -> ConvertedImage:
-        shape = _shape_of(image_layer.data)
         plane = self.plane_selection(image_layer, viewer, settings)
-        channels = self._extract_channels(image_layer.data, shape, plane, settings)
+        return self.convert_plane(
+            image_layer.data,
+            plane,
+            settings,
+            base_stem=base_stem or getattr(image_layer, "name", "image"),
+            invert=invert,
+        )
+
+    def convert_plane(
+        self,
+        data,
+        plane: PlaneSelection,
+        settings: ImageProcessingSettings,
+        *,
+        base_stem: str = "image",
+        invert: bool = False,
+    ) -> ConvertedImage:
+        """Convert an explicit plane without consulting a viewer's position."""
+        shape = _shape_of(data)
+        settings.validate(shape)
+        if (
+            len(plane.axis_indices) != len(shape)
+            or len(plane.axis_labels) != len(shape)
+            or len(plane.plane_axes) != 2
+            or len(set(plane.plane_axes)) != 2
+            or any(
+                isinstance(axis, (bool, np.bool_))
+                or not isinstance(axis, (int, np.integer))
+                or not 0 <= axis < len(shape)
+                for axis in plane.plane_axes
+            )
+            or settings.channel_axis in plane.plane_axes
+        ):
+            raise ImageConversionError("Invalid explicit Y, X plane selection.")
+        for axis, index in enumerate(plane.axis_indices):
+            if axis in plane.plane_axes or axis == settings.channel_axis:
+                if index is not None:
+                    raise ImageConversionError(
+                        "Spatial and channel axes must remain unsliced."
+                    )
+            elif (
+                isinstance(index, (bool, np.bool_))
+                or not isinstance(index, (int, np.integer))
+                or not 0 <= index < shape[axis]
+            ):
+                raise ImageConversionError(f"Invalid plane index for axis {axis}.")
+        channels = self._extract_channels(data, shape, plane, settings)
         reference_shape = next(
             channel.shape for channel in channels if channel is not None
         )
@@ -312,6 +360,12 @@ class ImageAdapter:
         normalized: list[np.ndarray] = []
         statistics: list[dict[str, float | str | None]] = []
         for channel in channels:
+            if settings.channel_axis is None and normalized:
+                # Grayscale feeds the same plane to R, G and B. Filtering and
+                # normalization are identical, so reuse their first result.
+                normalized.append(normalized[0])
+                statistics.append(statistics[0].copy())
+                continue
             if channel is None:
                 normalized.append(np.zeros(reference_shape, dtype=np.uint8))
                 statistics.append({"method": "empty", "lower": None, "upper": None})
@@ -327,6 +381,8 @@ class ImageAdapter:
                 lower=settings.lower,
                 upper=settings.upper,
                 source_dtype=channel.dtype,
+                integer_values=(settings.filter_method in {"none", "median"}
+                                and channel.dtype.kind in "uib" and channel.dtype.itemsize <= 2),
             )
             if invert:
                 converted = np.asarray(255 - converted, dtype=np.uint8)
@@ -336,10 +392,9 @@ class ImageAdapter:
             statistics.append(stats)
 
         rgb = np.ascontiguousarray(np.stack(normalized, axis=-1), dtype=np.uint8)
-        source_name = base_stem or getattr(image_layer, "name", "image")
         return ConvertedImage(
             data=rgb,
-            sample_id=self.sample_id(source_name, plane, settings.channel_axis),
+            sample_id=self.sample_id(base_stem, plane, settings.channel_axis),
             plane=plane,
             settings=settings,
             normalization_stats=tuple(statistics),
@@ -444,6 +499,7 @@ def normalize_to_uint8(
     lower: float | None = None,
     upper: float | None = None,
     source_dtype: np.dtype | None = None,
+    integer_values: bool = False,
 ) -> tuple[np.ndarray, dict[str, float | str | None]]:
     values = np.asarray(data)
     if values.ndim != 2:
@@ -471,9 +527,26 @@ def normalize_to_uint8(
             raise ImageConversionError(
                 "Percentile normalization requires 0 ≤ lower < upper ≤ 100."
             )
-        low_value, high_value = (
-            float(value) for value in np.percentile(finite_values, [lower, upper])
-        )
+        if integer_values:
+            dtype = np.dtype(source_dtype)
+            minimum = int(np.iinfo(dtype).min) if dtype.kind in "ui" else 0
+            maximum = int(np.iinfo(dtype).max) if dtype.kind in "ui" else 1
+            histogram = np.bincount(finite_values.astype(np.int64) - minimum,
+                                    minlength=maximum - minimum + 1)
+            cumulative = np.cumsum(histogram)
+
+            def quantile(percent):
+                position = (len(finite_values) - 1) * (float(percent) / 100.0)
+                index = int(math.floor(position))
+                a = int(np.searchsorted(cumulative, index + 1)) + minimum
+                b = int(np.searchsorted(cumulative, min(index + 2, len(finite_values)))) + minimum
+                return float(np.percentile(np.asarray([a, b], dtype=np.float64), (position - index) * 100))
+
+            low_value, high_value = quantile(lower), quantile(upper)
+        else:
+            low_value, high_value = (
+                float(value) for value in np.percentile(finite_values, [lower, upper])
+            )
     elif method == "z_score":
         if lower is None or upper is None or lower >= upper:
             raise ImageConversionError(

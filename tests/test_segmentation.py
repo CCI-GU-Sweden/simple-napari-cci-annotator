@@ -546,6 +546,31 @@ def test_segmentation_adapter_restores_source_resolution(tmp_path, monkeypatch):
     assert result.provenance == {"mode": "direct"}
 
 
+def test_segmentation_adapter_predicts_batch_in_one_model_call(tmp_path, monkeypatch):
+    model_path = tmp_path / "segment.pt"
+    model_path.write_bytes(b"weights")
+
+    class FakeYolo:
+        task = "segment"
+        names = {0: "Cell"}
+
+        def __init__(self, path):
+            self.calls = 0
+
+        def predict(self, **kwargs):
+            self.calls += 1
+            assert len(kwargs["source"]) == 2
+            return [SimpleNamespace(boxes=None, masks=None) for _ in kwargs["source"]]
+
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeYolo))
+    adapter = YoloSegmentationModel(model_path)
+    images = [np.zeros((64, 64, 3), dtype=np.uint8) for _ in range(2)]
+    results = adapter.predict_images(images, InferenceSettings(tile_size=64), {0: "Cell"})
+    assert adapter.model.calls == 1
+    assert len(results) == 2
+    assert all(result.mask.shape == (64, 64) for result in results)
+
+
 class _FullTilePredictor:
     def predict_image(self, image, settings, classes):
         height, width = image.shape[:2]

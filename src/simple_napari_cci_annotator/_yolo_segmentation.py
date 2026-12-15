@@ -41,15 +41,20 @@ class YoloSegmentationModel:
         image: np.ndarray,
         settings: InferenceSettings,
         classes: dict[int, str],
+        *,
+        component_policy: str = "largest",
     ) -> ComposedInstances:
-        array = np.asarray(image)
-        if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] != 3:
-            raise InferenceError("Segmentation inference requires an RGB uint8 image.")
-        bgr = np.ascontiguousarray(array[..., ::-1])
+        return self.predict_images([image], settings, classes, component_policy=component_policy)[0]
+
+    def predict_images(self, images, settings, classes, *, component_policy="largest"):
+        arrays = [np.asarray(image) for image in images]
+        if not arrays or any(a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3 for a in arrays):
+            raise InferenceError("Segmentation inference requires RGB uint8 images.")
+        bgr = [np.ascontiguousarray(a[..., ::-1]) for a in arrays]
         try:
             with self._prediction_lock:
                 results = self.model.predict(
-                    source=bgr,
+                    source=bgr[0] if len(bgr) == 1 else bgr,
                     imgsz=settings.tile_size,
                     conf=settings.confidence,
                     iou=settings.model_iou,
@@ -60,13 +65,17 @@ class YoloSegmentationModel:
                 )
         except Exception as exc:
             raise InferenceError(f"YOLO segmentation prediction failed: {exc}") from exc
-        if not results:
-            return _direct_result((), array.shape[:2], classes)
-        result = results[0]
+        if len(results) != len(arrays):
+            raise InferenceError("YOLO returned an unexpected number of tile results.")
+        return [self._convert_result(result, array.shape[:2], classes, component_policy)
+                for result, array in zip(results, arrays, strict=True)]
+
+    @staticmethod
+    def _convert_result(result, shape, classes, component_policy):
         boxes = getattr(result, "boxes", None)
         masks = getattr(result, "masks", None)
         if boxes is None or masks is None or len(boxes) == 0:
-            return _direct_result((), array.shape[:2], classes)
+            return _direct_result((), shape, classes, component_policy)
         mask_data = _to_numpy(masks.data)
         xyxy = _to_numpy(boxes.xyxy)
         confidence = _to_numpy(boxes.conf).reshape(-1)
@@ -74,7 +83,7 @@ class YoloSegmentationModel:
         if not (len(mask_data) == len(xyxy) == len(confidence) == len(class_ids)):
             raise InferenceError("YOLO returned inconsistent segmentation metadata.")
         predictions = []
-        height, width = array.shape[:2]
+        height, width = shape
         for raw_mask, coords, score, class_id in zip(
             mask_data, xyxy, confidence, class_ids, strict=True
         ):
@@ -94,10 +103,16 @@ class YoloSegmentationModel:
                     confidence=float(score),
                 )
             )
-        return _direct_result(predictions, (height, width), classes)
+        return _direct_result(predictions, (height, width), classes, component_policy)
 
 
-def _direct_result(predictions, image_shape, classes) -> ComposedInstances:
-    result = compose_predictions(predictions, image_shape, classes)
+def _direct_result(
+    predictions, image_shape, classes, component_policy="largest"
+) -> ComposedInstances:
+    result = compose_predictions(
+        predictions, image_shape, classes, component_policy=component_policy
+    )
     result.provenance.update({"mode": "direct"})
+    if component_policy != "largest":
+        result.provenance["component_policy"] = component_policy
     return result

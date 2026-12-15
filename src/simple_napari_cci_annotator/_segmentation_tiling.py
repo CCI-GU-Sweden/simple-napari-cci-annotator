@@ -81,9 +81,18 @@ class TiledSegmentationEngine:
         progress: Callable[[int, int, str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         clear_border_instances: bool = False,
+        component_policy: str = "largest",
+        num_workers: int | None = None,
+        batch_size: int = 1,
     ) -> ComposedInstances:
         total_started = perf_counter()
         settings.validate()
+        if component_policy not in {"largest", "preserve"}:
+            raise InferenceError("Component policy must be largest or preserve.")
+        if num_workers is not None and num_workers < 1:
+            raise InferenceError("Tile worker count must be positive.")
+        if type(batch_size) is not int or not 1 <= batch_size <= 64:
+            raise InferenceError("Tile batch size must be between 1 and 64.")
         array = np.asarray(image)
         if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] != 3:
             raise InferenceError("Tiled segmentation requires an RGB uint8 image.")
@@ -93,19 +102,22 @@ class TiledSegmentationEngine:
                 "Segmentation tile overlap must be smaller than half the tile size."
             )
         original_height, original_width = array.shape[:2]
-        padded, padding = _pad_to_core_grid(array, core_size)
-        rows = padded.shape[0] // core_size
-        columns = padded.shape[1] // core_size
+        if batch_size > 1:
+            padding = ((-original_height) % core_size, (-original_width) % core_size)
+            padded_shape = (original_height + padding[0], original_width + padding[1])
+            padded = None
+        else:
+            padded, padding = _pad_to_core_grid(array, core_size)
+            padded_shape = padded.shape[:2]
+        rows = padded_shape[0] // core_size
+        columns = padded_shape[1] // core_size
         tile_count = rows * columns
         if tile_count * settings.max_detections >= np.iinfo(np.uint32).max:
             raise InferenceError("The tile grid exceeds uint32 instance-ID capacity.")
         registry = _TileRegistry(tile_count, progress)
 
-        source = da.from_array(
-            padded,
-            chunks=(core_size, core_size, 3),
-            asarray=False,
-        )
+        source = (da.from_array(padded, chunks=(core_size, core_size, 3), asarray=False)
+                  if padded is not None else None)
 
         def predict_block(block, block_id=None):
             if cancelled is not None and cancelled():
@@ -114,7 +126,9 @@ class TiledSegmentationEngine:
             row, column = location[:2]
             tile_id = row * columns + column
             result = self.predictor.predict_image(
-                np.asarray(block), settings, dict(classes)
+                np.asarray(block), settings, dict(classes),
+                **({"component_policy": component_policy}
+                   if component_policy != "largest" else {}),
             )
             base_id = tile_id * settings.max_detections
             local_mask = np.asarray(result.mask, dtype=np.uint32)
@@ -159,12 +173,23 @@ class TiledSegmentationEngine:
             dtype=np.uint32,
             meta=np.empty((0, 0, 0), dtype=np.uint32),
             allow_rechunk=False,
-        )
+        ) if source is not None else None
         phase_started = perf_counter()
         try:
-            temporary_mask = np.asarray(
-                mapped.compute(scheduler="threads")[:, :, 0], dtype=np.uint32
-            )
+            if batch_size > 1:
+                from ._volume_chunked_tiles import predict_tiles_to_chunks
+
+                temporary_mask = np.empty(padded_shape, dtype=np.uint32)
+                registry, _ = predict_tiles_to_chunks(
+                    array, temporary_mask, self.predictor, settings, classes,
+                    component_policy=component_policy, cancelled=cancelled,
+                    progress=progress, batch_size=batch_size,
+                )
+            else:
+                temporary_mask = np.asarray(
+                    mapped.compute(scheduler="threads", num_workers=num_workers)[:, :, 0],
+                    dtype=np.uint32,
+                )
         except InferenceCancelled:
             raise
         except Exception as exc:
@@ -203,6 +228,8 @@ class TiledSegmentationEngine:
             registry.records,
             classes,
             equivalences,
+            present_ids=present_ids,
+            calculate_statistics=False,
         )
         _print_phase_timing("instance fusion and relabeling", phase_started)
         _check_cancelled(cancelled)
@@ -264,6 +291,8 @@ class TiledSegmentationEngine:
             ],
         }
         _print_phase_timing("merge provenance", phase_started)
+        if component_policy != "largest":
+            provenance["component_policy"] = component_policy
         _print_phase_timing("total tiled segmentation", total_started)
         _report_merge_phase(progress, tile_count, "Segmentation merge complete")
         return ComposedInstances(fused, records, cleanup, provenance)
@@ -315,8 +344,13 @@ def _seam_equivalences(
 
     def inspect(first, second, orientation: str, coordinate: int):
         active = (first != 0) & (second != 0) & (first != second)
-        for left, right in zip(first[active], second[active], strict=True):
-            first_id, second_id = sorted((int(left), int(right)))
+        left, right = first[active], second[active]
+        encoded = ((np.minimum(left, right).astype(np.uint64) << np.uint64(32))
+                   | np.maximum(left, right).astype(np.uint64))
+        values, positions = np.unique(encoded, return_index=True)
+        for value in values[np.argsort(positions)]:
+            key = int(value)
+            first_id, second_id = key >> 32, key & 0xffffffff
             first_record = records.get(first_id)
             second_record = records.get(second_id)
             if first_record is None or second_record is None:
@@ -357,9 +391,11 @@ def _canonical_relabel(
     records: Mapping[int, InstanceRecord],
     classes: Mapping[int, str],
     equivalences: tuple[tuple[int, int], ...],
+    *, present_ids=None, calculate_statistics=True,
 ) -> tuple[np.ndarray, dict[int, InstanceRecord], dict[int, int]]:
     phase_started = perf_counter()
-    present = sorted(int(value) for value in np.unique(mask) if value)
+    present = (sorted(present_ids) if present_ids is not None
+               else sorted(int(value) for value in np.unique(mask) if value))
     union_find = _UnionFind(present)
     for first, second in equivalences:
         if first in union_find.parent and second in union_find.parent:
@@ -402,7 +438,17 @@ def _canonical_relabel(
     output = lookup[np.asarray(mask)]
     _print_phase_timing("fusion mask lookup", phase_started)
     phase_started = perf_counter()
-    refreshed = refresh_instance_records(output, raw_records, classes)
+    if calculate_statistics:
+        refreshed = refresh_instance_records(output, raw_records, classes)
+    else:
+        refreshed = {
+            identifier: InstanceRecord(
+                instance_id=identifier, class_id=record["class_id"],
+                class_name=record["class_name"], confidence=record["confidence"],
+                source=record["source"], status=record["status"],
+                bbox=(0, 0, 0, 0), area=0, lineage=tuple(record["lineage"]),
+            ) for identifier, record in raw_records.items()
+        }
     _print_phase_timing("fusion intermediate instance statistics", phase_started)
     return (
         output,

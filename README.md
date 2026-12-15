@@ -24,7 +24,9 @@ The code is on [Githb](https://github.com/CCI-GU-Sweden/simple-napari-cci-annota
 
 From the repository root, install the plugin and napari into a Python 3.10–3.12 environment:
 
-```bash
+Use Python 3.11 or later for 3D volume prediction and assembly, which require Zarr 3.
+
+```bash 
 python -m pip install -e ".[all]"
 napari
 ```
@@ -64,10 +66,12 @@ The plugin helps you run YOLO detection or instance segmentation on microscopy i
 1. Choose **Bounding-box detection** or **Instance segmentation**, then create a project in an empty folder. Use **Open Project** to return to an existing one.
 2. Open an image in napari. Set the channel mapping, optional filter, and normalization, then use **Preview RGB Conversion** to check the pixels used for prediction and training.
 3. Select a compatible YOLO model and click **Predict Current RGB Plane**. Edit the resulting boxes or instance mask as needed.
-4. To save training data, select a 512×512 or 1024×1024 training crop, correct it, and click **Add Crop + Corrections**. The first saved annotation locks the project's image conversion and training patch size.
+4. Choose a 512×512 or 1024×1024 training patch and select a crop. Confirm the conversion and patch settings when prompted; this locks them for the project. Correct the crop and click **Add Crop + Corrections**. For a stack, selecting a crop loads the current plane's annotation automatically.
 5. Use **Save Current Output** to export a full-size prediction without adding it to the training annotations. For a whole folder, use **Batch image prediction** after the project settings are locked.
 
 Inference tiles default to the selected training crop size. You can set another tile size in the prediction controls.
+
+For a segmentation volume, expand **3D inference and assembly**, select its Z/Y/X/channel axes and Z range, then use **Predict Z Slices**. Inspect the saved per-slice masks over lazy views of the raw channels. The section supports conversion previews, cancellation, verified resume, and reopening saved runs without repeating inference. These slice instances are not yet assembled into 3D objects; see the [volume tutorial](TUTORIAL.md#predict-a-volume).
 
 ## Output
 

@@ -1288,6 +1288,18 @@ class _Viewer:
         return layer
 
 
+@pytest.fixture(autouse=True)
+def accept_crop_settings_confirmation(monkeypatch):
+    original = widget_module.QMessageBox.question
+
+    def question(parent, title, *args, **kwargs):
+        if title == "Confirm project settings":
+            return widget_module.QMessageBox.Yes
+        return original(parent, title, *args, **kwargs)
+
+    monkeypatch.setattr(widget_module.QMessageBox, "question", question)
+
+
 def test_widget_starts_with_disabled_model_controls(qtbot):
     widget = SimpleCciAnnotatorQWidget(_Viewer())
     qtbot.addWidget(widget)
@@ -1298,6 +1310,53 @@ def test_widget_starts_with_disabled_model_controls(qtbot):
     assert not widget._choose_model_button.isEnabled()
     assert not widget._predict_button.isEnabled()
     assert not widget._save_annotation_button.isEnabled()
+    assert "project" in widget._select_crop_button.toolTip().lower()
+
+
+def test_first_crop_confirms_settings_and_loads_zarr_plane(tmp_path, qtbot, monkeypatch):
+    import dask.array as da
+    zarr = pytest.importorskip(
+        "zarr", minversion="3.0", reason="This test writes a Zarr 3 array"
+    )
+
+    path = tmp_path / "stack.zarr"
+    source = zarr.open_array(str(path), mode="w", zarr_format=3,
+                             shape=(3, 16, 16), chunks=(1, 8, 8), dtype="uint16")
+    viewer = _Viewer()
+    image = viewer.add_image(da.from_zarr(source), name="stack", metadata={"axes": "ZYX"})
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    errors = []
+    monkeypatch.setattr(widget, "_show_error", errors.append)
+    project = ProjectStore.initialize(tmp_path / "project", task="segment")
+    widget._set_project(project)
+    widget._set_combo_data(widget._filter_combo, "median")
+    widget._set_combo_data(widget._normalization_combo, "percentile")
+    assert not project.config.image_processing.get("locked")
+    assert widget._select_crop_button.isEnabled()
+    prompts = []
+    def cancel(parent, title, message, *args):
+        prompts.append(message)
+        return widget_module.QMessageBox.Cancel
+    monkeypatch.setattr(widget_module.QMessageBox, "question", cancel)
+    widget._on_select_training_crop()
+    assert not project.config.image_processing["locked"]
+    assert not project.config.training_patch["locked"]
+    assert not widget._create_crop_button.isEnabled()
+    assert "median" in prompts[0] and "percentile" in prompts[0] and "1024" in prompts[0]
+    monkeypatch.setattr(widget_module.QMessageBox, "question", lambda *args: widget_module.QMessageBox.Yes)
+    widget._on_select_training_crop()
+    assert not errors
+    assert widget._create_crop_button.isEnabled()
+    assert project.config.image_processing["locked"]
+    assert project.config.training_patch["locked"]
+    assert ProjectStore.load(project.paths.root).config.image_processing["filter"]["method"] == "median"
+    assert widget._segmentation_matches_image(image)
+    widget._on_create_training_crop()
+    assert not errors
+    assert widget._crop_segmentation_layer() is not None
+    widget._crop_dirty = False
 
 
 @pytest.mark.parametrize("task", ["detect", "segment"])
@@ -1725,6 +1784,109 @@ def test_widget_creates_and_saves_fixed_training_crop(tmp_path, qtbot):
     }
     assert len(list(project.paths.images.iterdir())) == 1
     assert len(list(project.paths.labels.iterdir())) == 1
+
+
+def test_new_empty_segmentation_skips_full_validation(tmp_path, qtbot):
+    project = ProjectStore.initialize(
+        tmp_path / "empty-segmentation", task="segment", classes={0: "Cell"}
+    )
+    viewer = _Viewer()
+    image = _Image(np.zeros((32, 32), dtype=np.uint8), name="sample")
+    viewer.layers.append(image)
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    widget._set_project(project)
+    with patch.object(widget, "_refresh_segmentation_validation") as validate:
+        widget._load_annotations_for_image(image, force=True)
+        validate.assert_not_called()
+        assert not widget._segmentation_errors
+        widget._on_labels_data_changed()
+        validate.assert_called_once()
+    widget._annotation_dirty = False
+
+
+@pytest.mark.parametrize("task", ["segment", "detect"])
+def test_stack_browsing_defers_conversion_and_annotation_until_requested(tmp_path, qtbot, task):
+    project = ProjectStore.initialize(tmp_path / task, task=task, classes={0: "Cell"})
+    viewer = _Viewer()
+    image = _Image(np.zeros((4, 32, 32), dtype=np.uint8), name="stack", metadata={"axes": "ZYX"})
+    viewer.layers.append(image)
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    with patch.object(widget, "_convert_current_image", wraps=widget._convert_current_image) as convert:
+        widget._set_project(project)
+        assert convert.call_count == 0
+        assert widget._annotation_deferred
+        viewer.dims.current_step = (1, 0, 0)
+        widget._on_current_step_changed()
+        assert convert.call_count == 0
+        widget._on_reload_labels()
+        assert convert.call_count == 1
+        layer = widget._segmentation_layer() if task == "segment" else widget._annotation_layer()
+        assert layer is not None and layer.visible
+        viewer.dims.current_step = (2, 0, 0)
+        widget._on_current_step_changed()
+        assert convert.call_count == 1
+        assert not layer.visible
+        assert widget._annotation_deferred
+        viewer.dims.current_step = (1, 0, 0)
+        widget._on_current_step_changed()
+        assert layer.visible
+        assert not widget._annotation_deferred
+        assert convert.call_count == 1
+
+
+def test_unsaved_stack_annotation_is_preserved_when_switch_is_cancelled(tmp_path, qtbot):
+    project = ProjectStore.initialize(tmp_path / "project", task="segment", classes={0: "Cell"})
+    viewer = _Viewer()
+    image = _Image(np.zeros((4, 32, 32), dtype=np.uint8), name="stack", metadata={"axes": "ZYX"})
+    viewer.layers.append(image)
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    widget._set_project(project)
+    widget._on_reload_labels()
+    layer = widget._segmentation_layer()
+    widget._annotation_dirty = True
+    with patch.object(widget, "_resolve_unsaved_changes", return_value=False) as resolve:
+        viewer.dims.current_step = (1, 0, 0)
+        widget._on_current_step_changed()
+        resolve.assert_called_once()
+        assert widget._annotation_dirty and not layer.visible
+        assert not widget._new_instance_button.isEnabled()
+        viewer.dims.current_step = (0, 0, 0)
+        widget._on_current_step_changed()
+        assert layer.visible and widget._annotation_dirty
+    widget._annotation_dirty = False
+
+
+def test_saved_stack_annotation_reopens_on_request(tmp_path, qtbot):
+    project = ProjectStore.initialize(tmp_path / "project", task="segment", classes={0: "Cell"})
+    viewer = _Viewer()
+    image = _Image(np.zeros((2, 1024, 1024), dtype=np.uint8), name="stack", metadata={"axes": "ZYX"})
+    viewer.layers.append(image)
+    viewer.layers.selection.active = image
+    widget = SimpleCciAnnotatorQWidget(viewer)
+    qtbot.addWidget(widget)
+    widget._set_project(project)
+    widget._on_reload_labels()
+    labels = widget._segmentation_layer()
+    widget._on_new_mask_instance()
+    labels.data[10:12, 10:12] = labels.selected_label
+    widget._on_labels_data_changed()
+    with patch.object(widget, "_show_info"):
+        widget._on_save_segmentation()
+    assert not widget._annotation_dirty
+    viewer.dims.current_step = (1, 0, 0)
+    widget._on_current_step_changed()
+    widget._on_reload_labels()
+    assert not np.any(widget._segmentation_layer().data)
+    viewer.dims.current_step = (0, 0, 0)
+    widget._on_current_step_changed()
+    widget._on_reload_labels()
+    assert widget._segmentation_layer().data[10, 10] == 1
 
 
 def test_widget_segment_project_saves_and_reloads_instance_mask(tmp_path, qtbot):
