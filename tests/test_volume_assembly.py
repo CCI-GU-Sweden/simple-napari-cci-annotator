@@ -4,7 +4,9 @@ import json
 
 import numpy as np
 import pytest
-import zarr
+zarr = pytest.importorskip(
+    "zarr", minversion="3.0", reason="3D storage requires Zarr 3 (Python 3.11+)"
+)
 
 from simple_napari_cci_annotator._instance_mask import PredictedInstance, compose_predictions
 from simple_napari_cci_annotator._tiled_inference import InferenceCancelled

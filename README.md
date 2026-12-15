@@ -24,6 +24,8 @@ The code is on [Githb](https://github.com/CCI-GU-Sweden/simple-napari-cci-annota
 
 From the repository root, install the plugin and napari into a Python 3.10–3.12 environment:
 
+Use Python 3.11 or later for 3D volume prediction and assembly, which require Zarr 3.
+
 ```bash 
 python -m pip install -e ".[all]"
 napari

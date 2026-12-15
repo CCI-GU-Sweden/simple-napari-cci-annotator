@@ -8,6 +8,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+pytest.importorskip(
+    "zarr", minversion="3.0", reason="3D storage requires Zarr 3 (Python 3.11+)"
+)
+
 from simple_napari_cci_annotator._instance_mask import (
     PredictedInstance, compose_predictions,
     disconnected_instance_ids, split_prediction_components,

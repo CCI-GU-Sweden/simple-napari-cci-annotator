@@ -10,6 +10,10 @@ import pytest
 from qtpy.QtCore import QObject, Signal
 from qtpy.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
 
+pytest.importorskip(
+    "zarr", minversion="3.0", reason="3D storage requires Zarr 3 (Python 3.11+)"
+)
+
 from simple_napari_cci_annotator._image_adapter import ImageProcessingSettings
 from simple_napari_cci_annotator._instance_mask import PredictedInstance, compose_predictions
 from simple_napari_cci_annotator._tiled_inference import InferenceSettings

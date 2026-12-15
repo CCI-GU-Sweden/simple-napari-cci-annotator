@@ -1315,7 +1315,9 @@ def test_widget_starts_with_disabled_model_controls(qtbot):
 
 def test_first_crop_confirms_settings_and_loads_zarr_plane(tmp_path, qtbot, monkeypatch):
     import dask.array as da
-    import zarr
+    zarr = pytest.importorskip(
+        "zarr", minversion="3.0", reason="This test writes a Zarr 3 array"
+    )
 
     path = tmp_path / "stack.zarr"
     source = zarr.open_array(str(path), mode="w", zarr_format=3,
