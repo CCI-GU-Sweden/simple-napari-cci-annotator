@@ -459,6 +459,24 @@ def label_statistics(mask: np.ndarray) -> dict[int, LabelStatistic]:
             for instance_id in np.flatnonzero(counts[1:]) + 1
         }
 
+    # External masks can combine very large IDs with mostly empty pixels.
+    # Avoid sorting and allocating an inverse index for the background.
+    if np.count_nonzero(array) * 4 < array.size:
+        positions = np.flatnonzero(array)
+        values, inverse, counts = np.unique(array.ravel()[positions], return_inverse=True, return_counts=True)
+        yy, xx = np.divmod(positions, array.shape[1])
+        ymin = np.full(len(values), array.shape[0], dtype=np.intp)
+        xmin = np.full(len(values), array.shape[1], dtype=np.intp)
+        ymax = np.zeros(len(values), dtype=np.intp)
+        xmax = np.zeros(len(values), dtype=np.intp)
+        np.minimum.at(ymin, inverse, yy)
+        np.minimum.at(xmin, inverse, xx)
+        np.maximum.at(ymax, inverse, yy)
+        np.maximum.at(xmax, inverse, xx)
+        return {int(label): LabelStatistic(int(count), (int(y0), int(x0), int(y1) + 1, int(x1) + 1))
+                for label, count, y0, x0, y1, x1 in
+                zip(values, counts, ymin, xmin, ymax, xmax, strict=True)}
+
     values, inverse, counts = np.unique(
         array.reshape(-1), return_inverse=True, return_counts=True
     )

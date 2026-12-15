@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -318,6 +319,37 @@ def _source_digest(
         channels = [None]
     if scheme not in {"full-v1", "sample-v1"}:
         raise VolumeInferenceError("Unknown source fingerprint scheme.")
+    if scheme == "sample-v1":
+        height, width = volume.source_shape[axes.y], volume.source_shape[axes.x]
+        positions = sorted({(0, 0), (max(0, (height - 512) // 2), max(0, (width - 512) // 2)),
+                            (max(0, height - 512), max(0, width - 512))})
+
+        def sample_slice(z_index):
+            plane = volume.selection.plane(z_index)
+            blocks = []
+            for channel in channels:
+                for y, x in positions:
+                    _check_cancelled(cancelled)
+                    index = list(plane.axis_indices)
+                    index[axes.y], index[axes.x] = slice(y, y + 512), slice(x, x + 512)
+                    if axes.channel is not None:
+                        index[axes.channel] = channel
+                    blocks.append(np.ascontiguousarray(volume.data[tuple(index)]).tobytes())
+            return blocks
+
+        # Bound both concurrent reads and retained sample bytes, and hash in
+        # the original Z/channel/XY order to preserve existing run contracts.
+        z_indices = list(volume.selection.z_indices)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for start in range(0, len(z_indices), 4):
+                group = z_indices[start:start + 4]
+                for z_index, blocks in zip(group, executor.map(sample_slice, group), strict=True):
+                    _check_cancelled(cancelled)
+                    if progress is not None:
+                        progress(z_index)
+                    for block in blocks:
+                        digest.update(block)
+        return digest.hexdigest()
     for z_index in volume.selection.z_indices:
         if progress is not None:
             progress(z_index)
@@ -325,9 +357,6 @@ def _source_digest(
         for channel in channels:
             height, width = volume.source_shape[axes.y], volume.source_shape[axes.x]
             positions = ((y, x) for y in range(0, height, 512) for x in range(0, width, 512))
-            if scheme == "sample-v1":
-                positions = sorted({(0, 0), (max(0, (height - 512) // 2), max(0, (width - 512) // 2)),
-                                    (max(0, height - 512), max(0, width - 512))})
             for y, x in positions:
                 _check_cancelled(cancelled)
                 index = list(plane.axis_indices)

@@ -25,13 +25,18 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
     core = inference.tile_size - 2 * inference.overlap
     tile_mode = max(height, width) > inference.tile_size
     chunk = 512
+    # Larger conversion blocks reduce repeated halo reads from the source.
+    # Retain the conservative array budget for the larger working buffers.
+    other_estimate = (inference.tile_size**2 * (256 + 16 * (settings.tile_batch_size - 1))
+                      + max(height, width) * 32)
+    conversion_chunk = 1024 if other_estimate + 1024**2 * 192 <= settings.memory_budget_bytes else chunk
     chunks = (min(chunk, height), min(chunk, width))
     with tempfile.TemporaryDirectory(prefix=".cci-chunks-", dir=Path(store.root)) as work:
         group = zarr.open_group(work, mode="w", zarr_format=3)
         rgb = group.create_array("rgb", shape=(height, width, 3),
                                  chunks=(*chunks, 3), dtype="uint8")
         stats = convert_slice_to_chunks(
-            volume, z_index, rgb, chunk_xy=chunk, cancelled=cancelled,
+            volume, z_index, rgb, chunk_xy=conversion_chunk, cancelled=cancelled,
             progress=(lambda n, total: progress(n, total, "Converting chunks")) if progress else None,
         )
         fused = group.create_array("fused", shape=(height, width), chunks=chunks, dtype="uint32")

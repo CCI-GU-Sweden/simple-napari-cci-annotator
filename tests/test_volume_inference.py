@@ -398,6 +398,19 @@ def test_sampled_source_fingerprint_detects_sampled_changes_only():
     assert _source_digest(source, scheme="sample-v1") != before
 
 
+def test_parallel_sampled_fingerprint_keeps_original_byte_order():
+    import hashlib
+    from simple_napari_cci_annotator._volume_inference import _source_digest
+
+    source = volume(shape=(5, 600, 700))
+    expected = hashlib.sha256()
+    positions = sorted({(0, 0), (44, 94), (88, 188)})
+    for z in range(5):
+        for y, x in positions:
+            expected.update(np.ascontiguousarray(source.data[z, y:y + 512, x:x + 512]).tobytes())
+    assert _source_digest(source, scheme="sample-v1") == expected.hexdigest()
+
+
 def test_interrupted_manifest_commit_is_not_counted_as_a_completed_slice(tmp_path, monkeypatch):
     pipeline = runner(tmp_path)
     original = store_module._atomic_json

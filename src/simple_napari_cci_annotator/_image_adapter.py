@@ -381,6 +381,8 @@ class ImageAdapter:
                 lower=settings.lower,
                 upper=settings.upper,
                 source_dtype=channel.dtype,
+                integer_values=(settings.filter_method in {"none", "median"}
+                                and channel.dtype.kind in "uib" and channel.dtype.itemsize <= 2),
             )
             if invert:
                 converted = np.asarray(255 - converted, dtype=np.uint8)
@@ -497,6 +499,7 @@ def normalize_to_uint8(
     lower: float | None = None,
     upper: float | None = None,
     source_dtype: np.dtype | None = None,
+    integer_values: bool = False,
 ) -> tuple[np.ndarray, dict[str, float | str | None]]:
     values = np.asarray(data)
     if values.ndim != 2:
@@ -524,9 +527,26 @@ def normalize_to_uint8(
             raise ImageConversionError(
                 "Percentile normalization requires 0 ≤ lower < upper ≤ 100."
             )
-        low_value, high_value = (
-            float(value) for value in np.percentile(finite_values, [lower, upper])
-        )
+        if integer_values:
+            dtype = np.dtype(source_dtype)
+            minimum = int(np.iinfo(dtype).min) if dtype.kind in "ui" else 0
+            maximum = int(np.iinfo(dtype).max) if dtype.kind in "ui" else 1
+            histogram = np.bincount(finite_values.astype(np.int64) - minimum,
+                                    minlength=maximum - minimum + 1)
+            cumulative = np.cumsum(histogram)
+
+            def quantile(percent):
+                position = (len(finite_values) - 1) * (float(percent) / 100.0)
+                index = int(math.floor(position))
+                a = int(np.searchsorted(cumulative, index + 1)) + minimum
+                b = int(np.searchsorted(cumulative, min(index + 2, len(finite_values)))) + minimum
+                return float(np.percentile(np.asarray([a, b], dtype=np.float64), (position - index) * 100))
+
+            low_value, high_value = quantile(lower), quantile(upper)
+        else:
+            low_value, high_value = (
+                float(value) for value in np.percentile(finite_values, [lower, upper])
+            )
     elif method == "z_score":
         if lower is None or upper is None or lower >= upper:
             raise ImageConversionError(

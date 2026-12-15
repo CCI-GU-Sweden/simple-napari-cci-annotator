@@ -144,14 +144,15 @@ def compose_predictions(
 
     # Remove fully occluded IDs and compact in original model order so IDs are
     # deterministic and independent of confidence sort order.
-    compact = np.zeros_like(output)
+    present = np.bincount(output.ravel(), minlength=len(cleaned) + 1)
+    lookup = np.zeros(len(cleaned) + 1, dtype=np.uint32)
     raw_records: dict[int, dict] = {}
     next_id = 1
     for original_index, (prediction, _) in enumerate(cleaned):
         temporary_id = temporary_ids.get(original_index)
-        if temporary_id is None or not np.any(output == temporary_id):
+        if temporary_id is None or not present[temporary_id]:
             continue
-        compact[output == temporary_id] = next_id
+        lookup[temporary_id] = next_id
         raw_records[next_id] = {
             "class_id": prediction.class_id,
             "confidence": prediction.confidence,
@@ -160,6 +161,7 @@ def compose_predictions(
             "lineage": [original_index + 1],
         }
         next_id += 1
+    compact = lookup[output]
     records = refresh_instance_records(compact, raw_records, classes)
     return ComposedInstances(compact, records, tuple(cleanup))
 

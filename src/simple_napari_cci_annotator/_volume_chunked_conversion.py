@@ -85,14 +85,20 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
             done += 1
             if progress is not None:
                 progress(done, total)
-            values = raw.astype(np.float64, copy=False)
-            finite = values[np.isfinite(values)]
-            if finite.size:
-                low = min(low, float(finite.min()))
-                high = max(high, float(finite.max()))
-                if percentile:
-                    histogram += np.bincount(finite.astype(np.int64) - minimum,
-                                             minlength=len(histogram)).astype(np.uint64)
+            if percentile:
+                # The supported filters retain integer-valued pixels, so no
+                # float conversion or finite-value mask is needed here.
+                values = np.asarray(raw, dtype=np.int64).ravel()
+                if values.size:
+                    low = min(low, float(values.min()))
+                    high = max(high, float(values.max()))
+                    histogram += np.bincount(values - minimum, minlength=len(histogram)).astype(np.uint64)
+            else:
+                values = raw.astype(np.float64, copy=False)
+                finite = values[np.isfinite(values)]
+                if finite.size:
+                    low = min(low, float(finite.min()))
+                    high = max(high, float(finite.max()))
         if not math.isfinite(low):
             bounds[channel] = (None, None)
         elif percentile:

@@ -212,6 +212,8 @@ class TiledSegmentationEngine:
             registry.records,
             classes,
             equivalences,
+            present_ids=present_ids,
+            calculate_statistics=False,
         )
         _print_phase_timing("instance fusion and relabeling", phase_started)
         _check_cancelled(cancelled)
@@ -326,8 +328,13 @@ def _seam_equivalences(
 
     def inspect(first, second, orientation: str, coordinate: int):
         active = (first != 0) & (second != 0) & (first != second)
-        for left, right in zip(first[active], second[active], strict=True):
-            first_id, second_id = sorted((int(left), int(right)))
+        left, right = first[active], second[active]
+        encoded = ((np.minimum(left, right).astype(np.uint64) << np.uint64(32))
+                   | np.maximum(left, right).astype(np.uint64))
+        values, positions = np.unique(encoded, return_index=True)
+        for value in values[np.argsort(positions)]:
+            key = int(value)
+            first_id, second_id = key >> 32, key & 0xffffffff
             first_record = records.get(first_id)
             second_record = records.get(second_id)
             if first_record is None or second_record is None:
@@ -368,9 +375,11 @@ def _canonical_relabel(
     records: Mapping[int, InstanceRecord],
     classes: Mapping[int, str],
     equivalences: tuple[tuple[int, int], ...],
+    *, present_ids=None, calculate_statistics=True,
 ) -> tuple[np.ndarray, dict[int, InstanceRecord], dict[int, int]]:
     phase_started = perf_counter()
-    present = sorted(int(value) for value in np.unique(mask) if value)
+    present = (sorted(present_ids) if present_ids is not None
+               else sorted(int(value) for value in np.unique(mask) if value))
     union_find = _UnionFind(present)
     for first, second in equivalences:
         if first in union_find.parent and second in union_find.parent:
@@ -413,7 +422,17 @@ def _canonical_relabel(
     output = lookup[np.asarray(mask)]
     _print_phase_timing("fusion mask lookup", phase_started)
     phase_started = perf_counter()
-    refreshed = refresh_instance_records(output, raw_records, classes)
+    if calculate_statistics:
+        refreshed = refresh_instance_records(output, raw_records, classes)
+    else:
+        refreshed = {
+            identifier: InstanceRecord(
+                instance_id=identifier, class_id=record["class_id"],
+                class_name=record["class_name"], confidence=record["confidence"],
+                source=record["source"], status=record["status"],
+                bbox=(0, 0, 0, 0), area=0, lineage=tuple(record["lineage"]),
+            ) for identifier, record in raw_records.items()
+        }
     _print_phase_timing("fusion intermediate instance statistics", phase_started)
     return (
         output,

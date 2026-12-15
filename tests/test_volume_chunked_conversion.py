@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from simple_napari_cci_annotator._image_adapter import ImageConversionError, ImageProcessingSettings
+from simple_napari_cci_annotator._image_adapter import ImageConversionError, ImageProcessingSettings, normalize_to_uint8
 from simple_napari_cci_annotator._tiled_inference import InferenceCancelled
 from simple_napari_cci_annotator._volume_adapter import VolumeAdapter
 from simple_napari_cci_annotator._volume_chunked_conversion import convert_slice_to_chunks
@@ -85,3 +85,28 @@ def test_integer_percentile_matches_full_plane(dtype, lower, upper, filter_metho
     stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=7)
     np.testing.assert_array_equal(output, expected.data)
     assert stats == expected.normalization_stats
+
+
+def test_large_median_percentile_blocks_match_full_plane():
+    rng = np.random.default_rng(42)
+    data = rng.integers(0, 65536, size=(1, 1031, 1037), dtype=np.uint16)
+    image = SimpleNamespace(data=data, name="source", metadata={"axes": "ZYX"})
+    settings = ImageProcessingSettings(None, None, None, None, "percentile", lower=1, upper=99,
+                                       filter_method="median", filter_radius=1)
+    volume = VolumeAdapter().prepare(image, settings)
+    expected = volume.convert_slice(0).image
+    output = np.empty(expected.data.shape, dtype=np.uint8)
+    stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=1024)
+    np.testing.assert_array_equal(output, expected.data)
+    assert stats == expected.normalization_stats
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int16])
+def test_full_plane_integer_histogram_matches_percentile(dtype):
+    rng = np.random.default_rng(98)
+    data = rng.integers(0, 100, size=(79, 83), dtype=dtype).astype(np.float64)
+    options = dict(method="percentile", lower=3.2, upper=97.1, source_dtype=np.dtype(dtype))
+    expected, expected_stats = normalize_to_uint8(data, **options)
+    actual, stats = normalize_to_uint8(data, integer_values=True, **options)
+    np.testing.assert_array_equal(actual, expected)
+    assert stats == expected_stats
