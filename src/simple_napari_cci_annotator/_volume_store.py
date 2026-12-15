@@ -192,8 +192,10 @@ class VolumeMaskStore:
         Recovery removes damaged slice commits from the in-memory manifest.
         Nothing on disk changes until the caller starts the validated run.
         """
-        if verification not in {"full", "sample"} or (verification == "sample" and (writable or recover)):
+        if verification not in {"full", "sample", "sample_last_full"} or (verification == "sample" and (writable or recover)):
             raise VolumeStorageError("Sample verification is available only when opening a run read-only.")
+        if verification == "sample_last_full" and not (writable and recover):
+            raise VolumeStorageError("Fast resume verification requires writable recovery mode.")
         root = Path(root).expanduser().resolve()
         writer = _writer_lock(root) if writable else None
         masks = None
@@ -223,6 +225,15 @@ class VolumeMaskStore:
             if masks.shape != shape or masks.dtype != np.dtype("uint32"):
                 raise ValueError("Stored array does not match the manifest")
             store = cls(root, manifest, masks, writable=writable, writer=writer)
+            last_index = None
+            if verification == "sample_last_full":
+                completed = [i for i, entry in enumerate(manifest["slices"]) if entry.get("complete") is True]
+                def commit_order(i):
+                    try:
+                        return (store._metadata_path(i).stat().st_mtime_ns, i)
+                    except OSError:
+                        return (0, i)
+                last_index = max(completed, key=commit_order, default=None)
             for index, entry in enumerate(manifest["slices"]):
                 if cancelled is not None and cancelled():
                     raise InferenceCancelled("Stored run verification cancelled.")
@@ -231,7 +242,8 @@ class VolumeMaskStore:
                 if not entry["complete"]:
                     continue
                 try:
-                    store._verify_slice(index, cancelled=cancelled, verification=verification)
+                    check_mode = ("full" if verification == "full" or index == last_index else "sample")
+                    store._verify_slice(index, cancelled=cancelled, verification=check_mode)
                 except (VolumeStorageError, OSError, TypeError, ValueError):
                     if not recover:
                         raise
@@ -416,6 +428,15 @@ class VolumeMaskStore:
             raise VolumeStorageError("Cannot complete a run with missing slices.")
         self._manifest["status"] = status
         self._manifest["error"] = error
+        self._save()
+
+    def set_runtime_options(self, *, memory_budget_bytes: int, tile_batch_size: int) -> None:
+        """Record adjustable execution settings separately from the resume contract."""
+        self._ensure_writer()
+        self._manifest["runtime_options"] = {
+            "memory_budget_bytes": memory_budget_bytes,
+            "tile_batch_size": tile_batch_size,
+        }
         self._save()
 
     def mask_array(

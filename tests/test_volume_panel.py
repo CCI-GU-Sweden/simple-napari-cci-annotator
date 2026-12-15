@@ -8,6 +8,7 @@ import dask.array as da
 import numpy as np
 import pytest
 from qtpy.QtCore import QObject, Signal
+from qtpy.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
 
 from simple_napari_cci_annotator._image_adapter import ImageProcessingSettings
 from simple_napari_cci_annotator._instance_mask import PredictedInstance, compose_predictions
@@ -270,6 +271,70 @@ def test_open_saved_run_restores_its_z_selection_without_model_calls(panel, qtbo
     assert raw.data.shape == labels.data.shape == (2, 6, 7)
     assert raw.translate == labels.translate == (12, 20, 30)
     assert "Raw volume aligned" in panel.status.text()
+
+
+def test_open_run_restores_model_and_inference_controls(panel, qtbot):
+    panel.start()
+    wait_idle(panel, qtbot)
+    root = Path(panel.run_input.text())
+    host = panel.host
+    model = host._model
+    host._model = None
+    loaded = []
+
+    def load_model(path):
+        loaded.append(path)
+        host._model = model
+        return True
+
+    host._load_prediction_model = load_model
+    host._tile_size_spin = QSpinBox()
+    host._tile_size_spin.setRange(64, 8192)
+    host._overlap_percent_spin = QDoubleSpinBox()
+    host._overlap_percent_spin.setRange(0, 90)
+    host._overlap_percent_spin.setDecimals(4)
+    for name in ("_confidence_spin", "_model_iou_spin", "_merge_iou_spin"):
+        control = QDoubleSpinBox()
+        control.setRange(0, 1)
+        control.setDecimals(2)
+        setattr(host, name, control)
+    host._max_detections_spin = QSpinBox()
+    host._max_detections_spin.setRange(1, 100000)
+    host._device_combo = QComboBox()
+    host._device_combo.addItem("CPU", "cpu")
+    panel.invert.setChecked(True)
+    panel.memory_mb.setValue(2048)
+    panel.tile_batch_size.setValue(4)
+    panel.open_run(root)
+    wait_idle(panel, qtbot)
+    assert loaded == [model.path]
+    assert host._tile_size_spin.value() == 64
+    assert host._overlap_percent_spin.value() == 12.5
+    assert host._confidence_spin.value() == 0.25
+    assert host._model_iou_spin.value() == 0.45
+    assert host._merge_iou_spin.value() == 0.5
+    assert host._max_detections_spin.value() == 300
+    assert not panel.invert.isChecked()
+    assert panel.memory_mb.value() == 1024
+    assert panel.tile_batch_size.value() == 1
+
+
+def test_saved_volume_selection_is_restored_when_source_is_opened_later(panel, qtbot):
+    panel.z_start.setValue(1)
+    panel.z_stop.setValue(3)
+    panel.invert.setChecked(True)
+    panel.start()
+    wait_idle(panel, qtbot)
+    root = Path(panel.run_input.text())
+    source = panel._selected_source
+    panel.viewer.layers.remove(source)
+    panel.open_run(root)
+    wait_idle(panel, qtbot)
+    assert "Open and select the original source volume" in panel.status.text()
+    panel.viewer.layers.append(source)
+    assert panel._selected_source is source
+    assert (panel.z_start.value(), panel.z_stop.value()) == (1, 3)
+    assert panel.invert.isChecked()
 
 
 def test_unmatched_source_is_not_used_as_raw_overlay(panel, qtbot):

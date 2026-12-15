@@ -1,10 +1,8 @@
-"""Exact two-pass chunked RGB conversion for a subset of volume recipes.
-
-This is a building block for a disk-backed inference engine; the existing
-volume runner does not yet use it. It never approximates a full-plane recipe.
-"""
+"""Exact two-pass chunked RGB conversion for a subset of volume recipes."""
 
 import math
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 
 import numpy as np
 
@@ -15,7 +13,7 @@ from ._tiled_inference import InferenceCancelled
 _METHODS = {"min_max", "simple_max", "fixed_range", "dtype_range", "percentile"}
 
 
-def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=None, progress=None):
+def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1, cancelled=None, progress=None):
     """Write RGB uint8 chunks to an array-like destination and return statistics.
 
     Local filters and recipes with streamable exact bounds are supported. The
@@ -35,6 +33,8 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
         raise ImageConversionError("Chunked percentile requires unfiltered or median-filtered 8- or 16-bit integer data.")
     if type(chunk_xy) is not int or chunk_xy < 1:
         raise ImageConversionError("Chunk size must be a positive integer.")
+    if type(workers) is not int or not 1 <= workers <= 4:
+        raise ImageConversionError("Conversion workers must be between 1 and 4.")
     height, width = volume.geometry.shape[1:]
     if tuple(output.shape) != (height, width, 3) or np.dtype(output.dtype) != np.dtype("uint8"):
         raise ImageConversionError("Chunk output must be a YX3 uint8 array.")
@@ -72,6 +72,21 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
         return filtered[y.start - expanded_y.start:y.stop - expanded_y.start,
                         x.start - expanded_x.start:x.stop - expanded_x.start]
 
+    def read_blocks(selected_channels):
+        def read_block(position):
+            y, x = position
+            return y, x, tuple(read(channel, y, x) for channel in selected_channels)
+
+        positions = iter(blocks())
+        if workers == 1:
+            for position in positions:
+                yield read_block(position)
+            return
+        # Bound prefetched blocks and preserve order for deterministic output.
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while group := list(islice(positions, workers)):
+                yield from executor.map(read_block, group)
+
     bounds = {}
     for channel in distinct:
         low, high = math.inf, -math.inf
@@ -80,8 +95,7 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
             minimum = int(limits.min) if limits is not None else 0
             maximum = int(limits.max) if limits is not None else 1
             histogram = np.zeros(maximum - minimum + 1, dtype=np.uint64)
-        for y, x in blocks():
-            raw = read(channel, y, x)
+        for y, x, (raw,) in read_blocks((channel,)):
             done += 1
             if progress is not None:
                 progress(done, total)
@@ -138,10 +152,10 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, cancelled=
             low, high = bounds[channel]
             statistics.append({"method": settings.normalization, "lower": low, "upper": high,
                                "filter_method": settings.filter_method, "filter_radius": settings.filter_radius})
-    for y, x in blocks():
+    for y, x, raw_channels in read_blocks(distinct):
         converted = {}
-        for channel in distinct:
-            values = read(channel, y, x).astype(np.float64, copy=False)
+        for channel, raw in zip(distinct, raw_channels, strict=True):
+            values = raw.astype(np.float64, copy=False)
             done += 1
             if progress is not None:
                 progress(done, total)

@@ -444,6 +444,23 @@ def test_sampled_open_checks_saved_sample_checksum_and_legacy_limitation(tmp_pat
         VolumeMaskStore.open(root, writable=True, verification="sample")
 
 
+def test_fast_resume_samples_older_slices_and_fully_checks_last(tmp_path, monkeypatch):
+    pipeline = runner(tmp_path)
+    root = tmp_path / "run"
+    pipeline.run(root)
+    calls = []
+    original = VolumeMaskStore._verify_slice
+
+    def track(store, index, **kwargs):
+        calls.append((index, kwargs["verification"]))
+        return original(store, index, **kwargs)
+
+    monkeypatch.setattr(VolumeMaskStore, "_verify_slice", track)
+    pipeline.settings = replace(pipeline.settings, fast_resume=True)
+    pipeline.run(root, resume=True)
+    assert calls == [(0, "sample"), (1, "sample"), (2, "full")]
+
+
 def test_parallel_sampled_fingerprint_keeps_original_byte_order():
     import hashlib
     from simple_napari_cci_annotator._volume_inference import _source_digest

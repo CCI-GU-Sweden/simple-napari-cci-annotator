@@ -18,7 +18,8 @@ from simple_napari_cci_annotator._volume_chunked_conversion import convert_slice
 ])
 @pytest.mark.parametrize("invert", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
-def test_chunked_conversion_matches_full_slice(tmp_path, method, lower, upper, invert, multi):
+@pytest.mark.parametrize("workers", [1, 4])
+def test_chunked_conversion_matches_full_slice(tmp_path, method, lower, upper, invert, multi, workers):
     zarr = pytest.importorskip("zarr", minversion="3")
     rng = np.random.default_rng(42)
     data = rng.integers(0, 255, size=(2, 3, 15, 17), dtype=np.uint16)
@@ -32,7 +33,7 @@ def test_chunked_conversion_matches_full_slice(tmp_path, method, lower, upper, i
     expected = volume.convert_slice(1).image
     output = zarr.create_array(store=str(tmp_path / "rgb.zarr"), shape=expected.data.shape,
                                chunks=(5, 6, 3), dtype="uint8", zarr_format=3)
-    stats = convert_slice_to_chunks(volume, 1, output, chunk_xy=5)
+    stats = convert_slice_to_chunks(volume, 1, output, chunk_xy=5, workers=workers)
     np.testing.assert_array_equal(output[:], expected.data)
     assert stats == expected.normalization_stats
 

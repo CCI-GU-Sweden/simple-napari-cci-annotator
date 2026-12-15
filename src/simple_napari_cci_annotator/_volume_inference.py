@@ -32,6 +32,7 @@ class VolumeInferenceSettings:
     memory_budget_bytes: int = 1024**3
     chunked: bool = False
     tile_batch_size: int = 1
+    fast_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,8 @@ class VolumeInferenceRunner:
             raise VolumeInferenceError("Slice instance IDs exceed uint32 capacity.")
         if type(settings.chunked) is not bool:
             raise VolumeInferenceError("Chunked mode must be true or false.")
+        if type(settings.fast_resume) is not bool:
+            raise VolumeInferenceError("Fast resume must be true or false.")
         if type(settings.tile_batch_size) is not int or not 1 <= settings.tile_batch_size <= 64:
             raise VolumeInferenceError("Tile batch size must be between 1 and 64.")
         if settings.tile_batch_size > 1 and not settings.chunked:
@@ -186,8 +189,9 @@ class VolumeInferenceRunner:
             if resume:
                 store = VolumeMaskStore.open(
                     root, writable=True, recover=True, cancelled=cancelled,
+                    verification="sample_last_full" if self.settings.fast_resume else "full",
                     progress=lambda current, count: report(
-                        0, f"Verifying stored slices {current}/{count}"
+                        0, f"{'Fast-checking' if self.settings.fast_resume else 'Verifying'} stored slices {current}/{count}"
                     ),
                 )
                 if store.manifest["contract"] != contract:
@@ -198,6 +202,8 @@ class VolumeInferenceRunner:
                     )
             else:
                 store = VolumeMaskStore.create(root, contract)
+            store.set_runtime_options(memory_budget_bytes=self.settings.memory_budget_bytes,
+                                      tile_batch_size=self.settings.tile_batch_size)
             store.set_status("running")
             report(store.completed_count, "Slice inference started")
             for z_index in self.volume.selection.z_indices:

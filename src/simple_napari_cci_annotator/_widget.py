@@ -460,7 +460,8 @@ class SimpleCciAnnotatorQWidget(QWidget):
         )
         self._overlap_percent_spin = QDoubleSpinBox()
         self._overlap_percent_spin.setRange(0.0, 90.0)
-        self._overlap_percent_spin.setDecimals(1)
+        # Preserve a saved pixel overlap when converting it to a percentage.
+        self._overlap_percent_spin.setDecimals(4)
         self._overlap_percent_spin.setSuffix(" %")
         self._overlap_percent_spin.setValue(20.0)
         self._overlap_percent_spin.setToolTip(

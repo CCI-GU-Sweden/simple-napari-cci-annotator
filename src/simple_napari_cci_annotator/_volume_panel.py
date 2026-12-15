@@ -1,6 +1,7 @@
 """Volume controls and lazy previews for the annotator's collapsible section."""
 
 from pathlib import Path
+import json
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -234,6 +235,8 @@ class VolumePanel(QWidget):
         self._views = []
         self._hidden_sources = []
         self._displayed_run = None
+        self._pending_run_volume = None
+        self._restore_warnings = []
         self.source_combo = QComboBox()
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.zarr_convert_button = QPushButton("Copy Selected Volume to Zarr v3")
@@ -280,11 +283,11 @@ class VolumePanel(QWidget):
         self.open_button = QPushButton("Open Saved Run")
         self.open_button.clicked.connect(self._choose_run)
         self.allow_partial = QCheckBox("Show completed slices from an incomplete run")
-        self.sample_masks = QCheckBox("Fast open: sample saved masks")
+        self.sample_masks = QCheckBox("Fast open/resume: sample saved masks")
         self.sample_masks.setToolTip(
             "Read three regions per completed slice. Corruption outside sampled regions may go undetected. "
             "Older runs lack saved sample checksums, so sampled pixels can only be checked for valid instance IDs. "
-            "Resuming inference still performs full verification."
+            "On resume, the most recently saved slice receives a full check; older completed slices are sampled."
         )
         self.link_pixels = QSpinBox()
         self.link_pixels.setRange(1, 2147483647)
@@ -376,6 +379,9 @@ class VolumePanel(QWidget):
                 self.source_combo: "Choose a source volume; generated previews are excluded.",
                 self.z_stop: "Exclusive source Z bound. To process Z 0 through 9, use 10.",
                 self.allow_partial: "Missing slices display as zeros and are marked unfinished in metadata.",
+                self.sample_masks: ("Sample three regions of each completed slice. On resume the most recently "
+                                    "saved slice is checked in full. Older runs without sample checksums "
+                                    "cannot detect all changes, even within sampled regions."),
                 self.memory_mb: "Estimate for working arrays; model and GPU memory are additional.",
             }.get(control, "Configure or inspect the selected 3D volume."))
         try:
@@ -439,6 +445,8 @@ class VolumePanel(QWidget):
         if changed_source:
             self.z_start.setValue(0)
         self._axes_changed()
+        if self._pending_run_volume is not None and source is not None:
+            self._restore_volume_selection(self._pending_run_volume)
 
     def _axes_changed(self, index=None):
         if self._updating or self.busy:
@@ -692,6 +700,7 @@ class VolumePanel(QWidget):
                     memory_budget_bytes=self.memory_mb.value() * 1024**2,
                     chunked=self.chunked_inference.isChecked(),
                     tile_batch_size=self.tile_batch_size.value(),
+                    fast_resume=self.sample_masks.isChecked(),
                 ),
             )
             runner.validate()
@@ -750,11 +759,101 @@ class VolumePanel(QWidget):
         if self.busy or self._external_busy:
             return
         try:
+            self._restore_saved_run(root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._failed(f"Could not restore saved run settings: {exc}")
+            return
+        try:
             volume = self.prepare()
         except ValueError:
             volume = None
         self.run_input.setText(str(root))
         self._start_load(root, volume, self._selected_source)
+
+    def _restore_volume_selection(self, saved):
+        source = self._selected_source
+        if (source is None or source.name != saved["source_name"]
+                or tuple(source.data.shape) != tuple(saved["source_shape"])):
+            return False
+        selection = saved["selection"]
+        self._updating = True
+        try:
+            for name in ("Z", "Y", "X", "C"):
+                combo = self.axis_combos[name]
+                index = combo.findData(selection["axes"]["channel" if name == "C" else name.lower()])
+                if index < 0:
+                    raise ValueError(f"Saved {name} axis is unavailable.")
+                combo.setCurrentIndex(index)
+        finally:
+            self._updating = False
+        self._axes_changed()
+        for axis, value in enumerate(selection["fixed_indices"]):
+            if value is not None and axis in self.fixed_spins:
+                self.fixed_spins[axis].setValue(value)
+        self.z_start.setValue(selection["z_range"][0])
+        self.z_stop.setValue(selection["z_range"][1])
+        self.invert.setChecked(saved["inverted"])
+        self._pending_run_volume = None
+        self._restore_warnings = [item for item in self._restore_warnings if not item.startswith((
+            "Open and select the original source volume", "Select the original source volume"))]
+        return True
+
+    def _restore_saved_run(self, root):
+        manifest = json.loads((Path(root) / "run.json").read_text(encoding="utf-8"))
+        contract = manifest["contract"]
+        saved = contract["volume"]
+        inference = contract["inference"]
+        warnings = []
+        self._pending_run_volume = saved
+        matching = [i for i, source in enumerate(self._sources)
+                    if source.name == saved["source_name"] and tuple(source.data.shape) == tuple(saved["source_shape"])]
+        if len(matching) == 1:
+            self.source_combo.setCurrentIndex(matching[0] + 1)
+            self._restore_volume_selection(saved)
+        else:
+            warnings.append("Open and select the original source volume" if not matching else
+                            "Select the original source volume (multiple matches)")
+        self.invert.setChecked(saved["inverted"])
+        self.chunked_inference.setChecked(contract.get("execution_mode") == "chunked-v1")
+        runtime = manifest.get("runtime_options", {})
+        if "memory_budget_bytes" in runtime:
+            self.memory_mb.setValue(int(runtime["memory_budget_bytes"]) // 1024**2)
+        if "tile_batch_size" in runtime:
+            self.tile_batch_size.setValue(int(runtime["tile_batch_size"]))
+        if "memory_budget_bytes" not in runtime or "tile_batch_size" not in runtime:
+            warnings.append("Memory budget and tile batch size were not recorded for this run")
+        policy = self.policy.findData(contract["component_policy"])
+        if policy < 0:
+            raise ValueError("Saved component policy is unavailable.")
+        self.policy.setCurrentIndex(policy)
+        host = self.host
+        if hasattr(host, "_tile_size_spin"):
+            host._tile_size_spin.setValue(inference["tile_size"])
+            host._overlap_percent_spin.setValue(inference["overlap"] * 100.0 / inference["tile_size"])
+            for key, control in (("confidence", host._confidence_spin), ("model_iou", host._model_iou_spin),
+                                 ("merge_iou", host._merge_iou_spin), ("max_detections", host._max_detections_spin)):
+                control.setValue(inference[key])
+            device = host._device_combo.findData(inference["device"])
+            if device < 0:
+                warnings.append(f"Saved device {inference['device']} is unavailable")
+            else:
+                host._device_combo.setCurrentIndex(device)
+        model_path = Path(contract["model"]["path"])
+        current = getattr(host, "_model", None)
+        if current is None or Path(current.path).resolve() != model_path.resolve():
+            if not model_path.is_file():
+                warnings.append(f"Saved model is unavailable: {model_path}")
+            elif getattr(host, "_project", None) is None:
+                warnings.append("Open the matching segmentation project to load the model")
+            elif not hasattr(host, "_load_prediction_model") or not host._load_prediction_model(model_path):
+                warnings.append("Could not load the saved model")
+        try:
+            if host._effective_processing_settings().to_mapping() != saved["project_processing"]:
+                warnings.append("Project image-processing settings do not match the saved run")
+        except (ValueError, AttributeError):
+            warnings.append("Open the matching project to restore image processing")
+        self._restore_warnings = warnings
+        self.update_context()
 
     def _start_load(self, root, volume, source):
         self._load_volume = volume
@@ -839,7 +938,8 @@ class VolumePanel(QWidget):
             legacy = any(entry["complete"] and "mask_sample_sha256" not in entry for entry in manifest["slices"])
             verification = (" Sampled mask checks only; older slices lack sample checksums."
                             if legacy else " Sampled mask checks only.")
-        self.status.setText(f"3D: {completed}/{total} slices · {len(records)} unassembled instances. {note}{partial}{verification}")
+        warning = " " + "; ".join(self._restore_warnings) + "." if self._restore_warnings else ""
+        self.status.setText(f"3D: {completed}/{total} slices · {len(records)} unassembled instances. {note}{partial}{verification}{warning}")
 
     def _label_details(self, layer, by_id):
         record = by_id.get(layer.selected_label)
