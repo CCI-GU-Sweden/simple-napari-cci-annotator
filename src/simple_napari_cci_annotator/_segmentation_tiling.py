@@ -83,6 +83,7 @@ class TiledSegmentationEngine:
         clear_border_instances: bool = False,
         component_policy: str = "largest",
         num_workers: int | None = None,
+        batch_size: int = 1,
     ) -> ComposedInstances:
         total_started = perf_counter()
         settings.validate()
@@ -90,6 +91,8 @@ class TiledSegmentationEngine:
             raise InferenceError("Component policy must be largest or preserve.")
         if num_workers is not None and num_workers < 1:
             raise InferenceError("Tile worker count must be positive.")
+        if type(batch_size) is not int or not 1 <= batch_size <= 64:
+            raise InferenceError("Tile batch size must be between 1 and 64.")
         array = np.asarray(image)
         if array.dtype != np.uint8 or array.ndim != 3 or array.shape[2] != 3:
             raise InferenceError("Tiled segmentation requires an RGB uint8 image.")
@@ -99,19 +102,22 @@ class TiledSegmentationEngine:
                 "Segmentation tile overlap must be smaller than half the tile size."
             )
         original_height, original_width = array.shape[:2]
-        padded, padding = _pad_to_core_grid(array, core_size)
-        rows = padded.shape[0] // core_size
-        columns = padded.shape[1] // core_size
+        if batch_size > 1:
+            padding = ((-original_height) % core_size, (-original_width) % core_size)
+            padded_shape = (original_height + padding[0], original_width + padding[1])
+            padded = None
+        else:
+            padded, padding = _pad_to_core_grid(array, core_size)
+            padded_shape = padded.shape[:2]
+        rows = padded_shape[0] // core_size
+        columns = padded_shape[1] // core_size
         tile_count = rows * columns
         if tile_count * settings.max_detections >= np.iinfo(np.uint32).max:
             raise InferenceError("The tile grid exceeds uint32 instance-ID capacity.")
         registry = _TileRegistry(tile_count, progress)
 
-        source = da.from_array(
-            padded,
-            chunks=(core_size, core_size, 3),
-            asarray=False,
-        )
+        source = (da.from_array(padded, chunks=(core_size, core_size, 3), asarray=False)
+                  if padded is not None else None)
 
         def predict_block(block, block_id=None):
             if cancelled is not None and cancelled():
@@ -167,13 +173,23 @@ class TiledSegmentationEngine:
             dtype=np.uint32,
             meta=np.empty((0, 0, 0), dtype=np.uint32),
             allow_rechunk=False,
-        )
+        ) if source is not None else None
         phase_started = perf_counter()
         try:
-            temporary_mask = np.asarray(
-                mapped.compute(scheduler="threads", num_workers=num_workers)[:, :, 0],
-                dtype=np.uint32,
-            )
+            if batch_size > 1:
+                from ._volume_chunked_tiles import predict_tiles_to_chunks
+
+                temporary_mask = np.empty(padded_shape, dtype=np.uint32)
+                registry, _ = predict_tiles_to_chunks(
+                    array, temporary_mask, self.predictor, settings, classes,
+                    component_policy=component_policy, cancelled=cancelled,
+                    progress=progress, batch_size=batch_size,
+                )
+            else:
+                temporary_mask = np.asarray(
+                    mapped.compute(scheduler="threads", num_workers=num_workers)[:, :, 0],
+                    dtype=np.uint32,
+                )
         except InferenceCancelled:
             raise
         except Exception as exc:

@@ -430,12 +430,14 @@ class VolumeMaskStore:
         self._manifest["error"] = error
         self._save()
 
-    def set_runtime_options(self, *, memory_budget_bytes: int, tile_batch_size: int) -> None:
+    def set_runtime_options(self, *, memory_budget_bytes: int, tile_batch_size: int,
+                            allow_over_budget: bool = False) -> None:
         """Record adjustable execution settings separately from the resume contract."""
         self._ensure_writer()
         self._manifest["runtime_options"] = {
             "memory_budget_bytes": memory_budget_bytes,
             "tile_batch_size": tile_batch_size,
+            "allow_over_budget": allow_over_budget,
         }
         self._save()
 

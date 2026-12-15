@@ -36,6 +36,7 @@ class Predictor:
         if not self.path.exists():
             self.path.write_bytes(b"test model")
         self.calls = []
+        self.batch_calls = []
         self.empty = empty
 
     def predict_image(self, image, settings, classes, *, component_policy="largest"):
@@ -45,6 +46,11 @@ class Predictor:
         result = compose_predictions(predictions, mask.shape, classes, component_policy=component_policy)
         result.provenance["component_policy"] = component_policy
         return result
+
+    def predict_images(self, images, settings, classes, *, component_policy="largest"):
+        self.batch_calls.append(len(images))
+        return [self.predict_image(image, settings, classes, component_policy=component_policy)
+                for image in images]
 
 
 def volume(shape=(3, 8, 9), *, z_range=None, data=None):
@@ -155,6 +161,17 @@ def test_chunked_volume_runner_matches_existing_predictions(tmp_path, shape):
     assert len(timings) == shape[0]
     assert all(float(item["statistics_seconds"]) >= 0 and float(item["rgb_output_seconds"]) >= 0
                for item in timings)
+    with (chunked.run_root / "slice_phases.csv").open(newline="", encoding="utf-8") as stream:
+        slices = list(csv.DictReader(stream))
+    assert len(slices) == shape[0]
+    assert all(float(item["saving_seconds"]) >= 0 and float(item["components_seconds"]) >= 0
+               for item in slices)
+    if max(shape[1:]) > INFERENCE.tile_size:
+        with (chunked.run_root / "prediction_phases.csv").open(newline="", encoding="utf-8") as stream:
+            phases = list(csv.DictReader(stream))
+        assert len(phases) == shape[0]
+        assert all(float(item["read_seconds"]) >= 0 and float(item["model_and_mask_seconds"]) >= 0
+                   and float(item["record_and_write_seconds"]) >= 0 for item in phases)
     with VolumeMaskStore.open(standard.run_root) as normal, VolumeMaskStore.open(chunked.run_root) as out:
         assert out.manifest["contract"]["execution_mode"] == "chunked-v1"
         for z in source.selection.z_indices:
@@ -164,6 +181,21 @@ def test_chunked_volume_runner_matches_existing_predictions(tmp_path, shape):
             assert actual_meta["instances"] == expected_meta["instances"]
             assert actual_meta["conversion"] == expected_meta["conversion"]
             assert actual_meta["provenance"] == expected_meta["provenance"]
+
+
+def test_non_chunked_volume_batches_match_single_tile_predictions(tmp_path):
+    source = volume(shape=(1, 80, 90))
+    single_predictor = Predictor(tmp_path / "single.pt")
+    batch_predictor = Predictor(tmp_path / "batch.pt")
+    single = runner(tmp_path, source=source, predictor=single_predictor).run(tmp_path / "single")
+    settings = VolumeInferenceSettings(INFERENCE, tile_batch_size=3)
+    batched = runner(tmp_path, source=source, predictor=batch_predictor, settings=settings).run(tmp_path / "batched")
+    assert batch_predictor.batch_calls == [3]
+    with VolumeMaskStore.open(single.run_root) as first, VolumeMaskStore.open(batched.run_root) as second:
+        expected_mask, expected_meta = first.read_slice(0)
+        actual_mask, actual_meta = second.read_slice(0)
+    np.testing.assert_array_equal(actual_mask, expected_mask)
+    assert actual_meta == expected_meta
 
 
 def test_chunked_runner_rejects_unsupported_processing_before_creating_output(tmp_path):
@@ -522,6 +554,11 @@ def test_memory_limit_and_model_compatibility_fail_before_output(tmp_path):
     with pytest.raises(VolumeInferenceError, match="exceeds"):
         pipeline.run(tmp_path / "run")
     assert not (tmp_path / "run").exists()
+    pipeline.settings = VolumeInferenceSettings(INFERENCE, memory_budget_bytes=1, allow_over_budget=True)
+    assert pipeline.validate() > pipeline.settings.memory_budget_bytes
+    result = pipeline.run(tmp_path / "override")
+    with VolumeMaskStore.open(result.run_root) as store:
+        assert store.manifest["runtime_options"]["allow_over_budget"] is True
     pipeline.settings = VolumeInferenceSettings(INFERENCE)
     pipeline.predictor.task = "detect"
     with pytest.raises(VolumeInferenceError, match="segmentation model"):

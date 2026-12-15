@@ -256,11 +256,16 @@ class VolumePanel(QWidget):
         self.memory_mb = QSpinBox()
         self.memory_mb.setRange(16, 65536)
         self.memory_mb.setValue(1024)
+        self.allow_over_budget = QCheckBox("Allow inference above estimated array budget")
+        self.allow_over_budget.setToolTip(
+            "Proceed when the estimated array memory exceeds the budget. Actual RAM use may be higher or lower; "
+            "the process or system can run out of memory. This does not allocate more RAM."
+        )
         self.chunked_inference = QCheckBox("Chunked slice inference (experimental)")
         self.tile_batch_size = QSpinBox()
         self.tile_batch_size.setRange(1, 64)
         self.tile_batch_size.setValue(1)
-        self.tile_batch_size.setToolTip("Number of tiles per model call for chunked inference. Larger batches need more GPU memory; start with 1 or 2 and increase gradually.")
+        self.tile_batch_size.setToolTip("Number of tiles per model call in volume inference. Larger batches need more GPU memory; start with 1 or 2 and increase gradually.")
         self.chunked_inference.setToolTip(
             "Use disk-backed chunks. Supports local filters and min-max, simple-max, "
             "fixed-range, dtype-range, or unfiltered/median-filtered 8/16-bit percentile normalization. Source-reader chunks, "
@@ -333,8 +338,9 @@ class VolumePanel(QWidget):
         form.addRow("Preview source Z", self.preview_z)
         form.addRow("Component cleanup", self.policy)
         form.addRow("Array memory budget (MiB)", self.memory_mb)
+        form.addRow(self.allow_over_budget)
         form.addRow(self.chunked_inference)
-        form.addRow("Tile batch size (chunked)", self.tile_batch_size)
+        form.addRow("Tile batch size", self.tile_batch_size)
         form.addRow(self.invert)
         output_row = QHBoxLayout()
         output_row.addWidget(self.output_input)
@@ -519,7 +525,7 @@ class VolumePanel(QWidget):
         self.predict_button.setToolTip(reason)
         for control in (
             self.source_combo, *self.axis_combos.values(), self.fixed_widget,
-            self.z_start, self.z_stop, self.preview_z, self.memory_mb, self.policy,
+            self.z_start, self.z_stop, self.preview_z, self.memory_mb, self.allow_over_budget, self.policy,
             self.chunked_inference,
             self.tile_batch_size,
             self.invert, self.output_input, self.output_button, self.run_input,
@@ -701,6 +707,7 @@ class VolumePanel(QWidget):
                     chunked=self.chunked_inference.isChecked(),
                     tile_batch_size=self.tile_batch_size.value(),
                     fast_resume=self.sample_masks.isChecked(),
+                    allow_over_budget=self.allow_over_budget.isChecked(),
                 ),
             )
             runner.validate()
@@ -820,6 +827,7 @@ class VolumePanel(QWidget):
             self.memory_mb.setValue(int(runtime["memory_budget_bytes"]) // 1024**2)
         if "tile_batch_size" in runtime:
             self.tile_batch_size.setValue(int(runtime["tile_batch_size"]))
+        self.allow_over_budget.setChecked(runtime.get("allow_over_budget", False))
         if "memory_budget_bytes" not in runtime or "tile_batch_size" not in runtime:
             warnings.append("Memory budget and tile batch size were not recorded for this run")
         policy = self.policy.findData(contract["component_policy"])

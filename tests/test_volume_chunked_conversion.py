@@ -55,16 +55,20 @@ def test_empty_nan_and_unsupported_recipes(tmp_path):
 
 
 @pytest.mark.parametrize("method", ["median", "mean", "gaussian", "white_tophat"])
-def test_local_filter_halos_match_full_plane(method):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_local_filter_halos_match_full_plane(method, lazy):
     rng = np.random.default_rng(11)
     data = rng.integers(0, 65535, (1, 19, 23), dtype=np.uint16)
+    if lazy:
+        import dask.array as da
+        data = da.from_array(data, chunks=(1, 6, 7))
     image = SimpleNamespace(data=data, name="source", metadata={"axes": "ZYX"})
     settings = ImageProcessingSettings(None, None, None, None, "min_max",
                                        filter_method=method, filter_radius=2)
     volume = VolumeAdapter().prepare(image, settings)
     expected = volume.convert_slice(0).image
     output = np.empty(expected.data.shape, dtype=np.uint8)
-    stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=5)
+    stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=5, workers=4)
     np.testing.assert_array_equal(output, expected.data)
     assert stats == expected.normalization_stats
 
@@ -89,9 +93,10 @@ def test_integer_percentile_matches_full_plane(dtype, lower, upper, filter_metho
 
 
 def test_large_median_percentile_blocks_match_full_plane():
+    import dask.array as da
     rng = np.random.default_rng(42)
     data = rng.integers(0, 65536, size=(1, 1031, 1037), dtype=np.uint16)
-    image = SimpleNamespace(data=data, name="source", metadata={"axes": "ZYX"})
+    image = SimpleNamespace(data=da.from_array(data, chunks=(1, 512, 512)), name="source", metadata={"axes": "ZYX"})
     settings = ImageProcessingSettings(None, None, None, None, "percentile", lower=1, upper=99,
                                        filter_method="median", filter_radius=1)
     volume = VolumeAdapter().prepare(image, settings)

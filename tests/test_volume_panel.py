@@ -305,6 +305,7 @@ def test_open_run_restores_model_and_inference_controls(panel, qtbot):
     panel.invert.setChecked(True)
     panel.memory_mb.setValue(2048)
     panel.tile_batch_size.setValue(4)
+    panel.allow_over_budget.setChecked(True)
     panel.open_run(root)
     wait_idle(panel, qtbot)
     assert loaded == [model.path]
@@ -317,6 +318,7 @@ def test_open_run_restores_model_and_inference_controls(panel, qtbot):
     assert not panel.invert.isChecked()
     assert panel.memory_mb.value() == 1024
     assert panel.tile_batch_size.value() == 1
+    assert not panel.allow_over_budget.isChecked()
 
 
 def test_saved_volume_selection_is_restored_when_source_is_opened_later(panel, qtbot):

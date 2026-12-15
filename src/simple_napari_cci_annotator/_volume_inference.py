@@ -36,6 +36,7 @@ class VolumeInferenceSettings:
     chunked: bool = False
     tile_batch_size: int = 1
     fast_resume: bool = False
+    allow_over_budget: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,10 +101,12 @@ class VolumeInferenceRunner:
             raise VolumeInferenceError("Chunked mode must be true or false.")
         if type(settings.fast_resume) is not bool:
             raise VolumeInferenceError("Fast resume must be true or false.")
+        if type(settings.allow_over_budget) is not bool:
+            raise VolumeInferenceError("The memory estimate override must be true or false.")
         if type(settings.tile_batch_size) is not int or not 1 <= settings.tile_batch_size <= 64:
             raise VolumeInferenceError("Tile batch size must be between 1 and 64.")
-        if settings.tile_batch_size > 1 and not settings.chunked:
-            raise VolumeInferenceError("Tile batching requires chunked slice inference.")
+        if settings.tile_batch_size > 1 and not callable(getattr(self.predictor, "predict_images", None)):
+            raise VolumeInferenceError("The selected predictor does not support tile batching.")
         from ._volume_zarr import _require_zarr
 
         _require_zarr()
@@ -130,8 +133,8 @@ class VolumeInferenceRunner:
         else:
             # Conservative full-plane estimate. Model memory is additional.
             area = rows * columns * core**2 if tiled else height * width
-            estimate = area * 256 + inference.tile_size**2 * 64
-        if estimate > settings.memory_budget_bytes:
+            estimate = area * 256 + inference.tile_size**2 * 64 * settings.tile_batch_size
+        if estimate > settings.memory_budget_bytes and not settings.allow_over_budget:
             raise VolumeInferenceError(
                 f"Estimated slice array memory ({estimate} bytes) exceeds "
                 f"the budget ({settings.memory_budget_bytes} bytes)."
@@ -206,7 +209,8 @@ class VolumeInferenceRunner:
             else:
                 store = VolumeMaskStore.create(root, contract)
             store.set_runtime_options(memory_budget_bytes=self.settings.memory_budget_bytes,
-                                      tile_batch_size=self.settings.tile_batch_size)
+                                      tile_batch_size=self.settings.tile_batch_size,
+                                      allow_over_budget=self.settings.allow_over_budget)
             store.set_status("running")
             report(store.completed_count, "Slice inference started")
             for z_index in self.volume.selection.z_indices:
@@ -264,6 +268,7 @@ class VolumeInferenceRunner:
                         cancelled=cancelled,
                         component_policy=self.settings.component_policy,
                         num_workers=1,
+                        batch_size=self.settings.tile_batch_size,
                     )
                 else:
                     kwargs = (

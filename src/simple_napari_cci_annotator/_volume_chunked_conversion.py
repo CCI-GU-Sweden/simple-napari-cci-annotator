@@ -3,7 +3,10 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
+from itertools import islice
 
+import dask
+import dask.array as da
 import numpy as np
 
 from ._image_adapter import ImageConversionError, apply_image_filter
@@ -53,7 +56,7 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             for x in range(0, width, chunk_xy):
                 yield slice(y, min(y + chunk_xy, height)), slice(x, min(x + chunk_xy, width))
 
-    def read(channel, y, x):
+    def source_index(channel, y, x):
         if cancelled is not None and cancelled():
             raise InferenceCancelled("Chunked volume conversion cancelled.")
         index = list(plane.axis_indices)
@@ -65,18 +68,33 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
         index[axes.y], index[axes.x] = expanded_y, expanded_x
         if axes.channel is not None:
             index[axes.channel] = channel
+        return tuple(index), expanded_y, expanded_x
+
+    def read(channel, y, x, raw=None):
+        index, expanded_y, expanded_x = source_index(channel, y, x)
         remaining = [i for i, value in enumerate(index) if isinstance(value, slice)]
-        raw = np.asarray(volume.data[tuple(index)])
+        if raw is None:
+            raw = np.asarray(volume.data[index])
         raw = raw.transpose(remaining.index(axes.y), remaining.index(axes.x))
         filtered = apply_image_filter(raw, method=settings.filter_method, radius=settings.filter_radius)
         return filtered[y.start - expanded_y.start:y.stop - expanded_y.start,
                         x.start - expanded_x.start:x.stop - expanded_x.start]
 
-    def process_blocks(process):
+    def process_blocks(process, selected_channels):
         positions = iter(blocks())
+        if isinstance(volume.data, da.Array):
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                while group := list(islice(positions, workers)):
+                    requests = [volume.data[source_index(channel, y, x)[0]]
+                                for y, x in group for channel in selected_channels]
+                    arrays = iter(dask.compute(*requests, scheduler="threads", num_workers=workers))
+                    inputs = [(position, tuple(next(arrays) for _ in selected_channels))
+                              for position in group]
+                    yield from executor.map(lambda item: process(*item), inputs)
+            return
         if workers == 1:
             for position in positions:
-                yield process(position)
+                yield process(position, None)
             return
         # Keep a bounded rolling window of tasks in flight while the caller
         # merges histograms or writes completed chunks. Preserve block order.
@@ -86,12 +104,12 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
                 position = next(positions, None)
                 if position is None:
                     break
-                pending.append(executor.submit(process, position))
+                pending.append(executor.submit(process, position, None))
             while pending:
                 result = pending.popleft().result()
                 position = next(positions, None)
                 if position is not None:
-                    pending.append(executor.submit(process, position))
+                    pending.append(executor.submit(process, position, None))
                 yield result
 
     bounds = {}
@@ -102,9 +120,9 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             minimum = int(limits.min) if limits is not None else 0
             maximum = int(limits.max) if limits is not None else 1
             histogram = np.zeros(maximum - minimum + 1, dtype=np.uint64)
-        def summarize(position):
+        def summarize(position, loaded):
             y, x = position
-            raw = read(channel, y, x)
+            raw = read(channel, y, x, None if loaded is None else loaded[0])
             if percentile:
                 values = np.asarray(raw, dtype=np.int64).ravel()
                 if values.size:
@@ -117,7 +135,7 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
                     return float(finite.min()), float(finite.max()), None
             return math.inf, -math.inf, None
 
-        for block_low, block_high, block_histogram in process_blocks(summarize):
+        for block_low, block_high, block_histogram in process_blocks(summarize, (channel,)):
             done += 1
             if progress is not None:
                 progress(done, total)
@@ -163,11 +181,11 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             low, high = bounds[channel]
             statistics.append({"method": settings.normalization, "lower": low, "upper": high,
                                "filter_method": settings.filter_method, "filter_radius": settings.filter_radius})
-    def convert_block(position):
+    def convert_block(position, loaded):
         y, x = position
         converted = {}
-        for channel in distinct:
-            raw = read(channel, y, x)
+        for index, channel in enumerate(distinct):
+            raw = read(channel, y, x, None if loaded is None else loaded[index])
             values = raw.astype(np.float64, copy=False)
             low, high = bounds[channel]
             if low is None or high is None or high <= low or not all(map(math.isfinite, (low, high))):
@@ -185,7 +203,7 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
                 rgb[..., color] = converted[channel]
         return y, x, rgb
 
-    for y, x, rgb in process_blocks(convert_block):
+    for y, x, rgb in process_blocks(convert_block, distinct):
         done += len(distinct)
         if progress is not None:
             progress(done, total)
