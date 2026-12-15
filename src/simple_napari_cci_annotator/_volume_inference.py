@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -11,6 +12,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+import dask
+import dask.array as da
 
 from ._instance_mask import split_prediction_components
 from ._segmentation_io import _sha256
@@ -330,9 +333,8 @@ def _source_digest(
         positions = sorted({(0, 0), (max(0, (height - 512) // 2), max(0, (width - 512) // 2)),
                             (max(0, height - 512), max(0, width - 512))})
 
-        def sample_slice(z_index):
+        def sample_indices(z_index):
             plane = volume.selection.plane(z_index)
-            blocks = []
             for channel in channels:
                 for y, x in positions:
                     _check_cancelled(cancelled)
@@ -340,21 +342,38 @@ def _source_digest(
                     index[axes.y], index[axes.x] = slice(y, y + 512), slice(x, x + 512)
                     if axes.channel is not None:
                         index[axes.channel] = channel
-                    blocks.append(np.ascontiguousarray(volume.data[tuple(index)]).tobytes())
-            return blocks
+                    yield tuple(index)
 
-        # Bound both concurrent reads and retained sample bytes, and hash in
-        # the original Z/channel/XY order to preserve existing run contracts.
+        def sample_slice(z_index):
+            return [np.ascontiguousarray(volume.data[index]).tobytes()
+                    for index in sample_indices(z_index)]
+
+        # Leave one logical CPU free, and bound returned samples to 128 MiB.
+        # Hash in the original order to preserve existing run contracts.
+        sample_bytes = max(1, len(channels) * len(positions) * 512 * 512 * np.dtype(volume.source_dtype).itemsize)
+        workers = max(1, min(max(1, (os.cpu_count() or 1) - 1), (128 * 1024**2) // sample_bytes or 1))
         z_indices = list(volume.selection.z_indices)
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            for start in range(0, len(z_indices), 4):
-                group = z_indices[start:start + 4]
-                for z_index, blocks in zip(group, executor.map(sample_slice, group), strict=True):
+        if isinstance(volume.data, da.Array):
+            for start in range(0, len(z_indices), workers):
+                group = z_indices[start:start + workers]
+                requests = [volume.data[index] for z in group for index in sample_indices(z)]
+                result = iter(dask.compute(*requests, scheduler="threads", num_workers=workers))
+                for z_index in group:
                     _check_cancelled(cancelled)
                     if progress is not None:
                         progress(z_index)
-                    for block in blocks:
-                        digest.update(block)
+                    for _ in range(len(channels) * len(positions)):
+                        digest.update(memoryview(np.ascontiguousarray(next(result))).cast("B"))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                for start in range(0, len(z_indices), workers):
+                    group = z_indices[start:start + workers]
+                    for z_index, blocks in zip(group, executor.map(sample_slice, group), strict=True):
+                        _check_cancelled(cancelled)
+                        if progress is not None:
+                            progress(z_index)
+                        for block in blocks:
+                            digest.update(block)
         return digest.hexdigest()
     for z_index in volume.selection.z_indices:
         if progress is not None:

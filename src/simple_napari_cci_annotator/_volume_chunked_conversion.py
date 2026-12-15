@@ -33,8 +33,8 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
         raise ImageConversionError("Chunked percentile requires unfiltered or median-filtered 8- or 16-bit integer data.")
     if type(chunk_xy) is not int or chunk_xy < 1:
         raise ImageConversionError("Chunk size must be a positive integer.")
-    if type(workers) is not int or not 1 <= workers <= 4:
-        raise ImageConversionError("Conversion workers must be between 1 and 4.")
+    if type(workers) is not int or not 1 <= workers <= 256:
+        raise ImageConversionError("Conversion workers must be between 1 and 256.")
     height, width = volume.geometry.shape[1:]
     if tuple(output.shape) != (height, width, 3) or np.dtype(output.dtype) != np.dtype("uint8"):
         raise ImageConversionError("Chunk output must be a YX3 uint8 array.")
@@ -72,20 +72,16 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
         return filtered[y.start - expanded_y.start:y.stop - expanded_y.start,
                         x.start - expanded_x.start:x.stop - expanded_x.start]
 
-    def read_blocks(selected_channels):
-        def read_block(position):
-            y, x = position
-            return y, x, tuple(read(channel, y, x) for channel in selected_channels)
-
+    def process_blocks(process):
         positions = iter(blocks())
         if workers == 1:
             for position in positions:
-                yield read_block(position)
+                yield process(position)
             return
         # Bound prefetched blocks and preserve order for deterministic output.
         with ThreadPoolExecutor(max_workers=workers) as executor:
             while group := list(islice(positions, workers)):
-                yield from executor.map(read_block, group)
+                yield from executor.map(process, group)
 
     bounds = {}
     for channel in distinct:
@@ -95,24 +91,28 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             minimum = int(limits.min) if limits is not None else 0
             maximum = int(limits.max) if limits is not None else 1
             histogram = np.zeros(maximum - minimum + 1, dtype=np.uint64)
-        for y, x, (raw,) in read_blocks((channel,)):
-            done += 1
-            if progress is not None:
-                progress(done, total)
+        def summarize(position):
+            y, x = position
+            raw = read(channel, y, x)
             if percentile:
-                # The supported filters retain integer-valued pixels, so no
-                # float conversion or finite-value mask is needed here.
                 values = np.asarray(raw, dtype=np.int64).ravel()
                 if values.size:
-                    low = min(low, float(values.min()))
-                    high = max(high, float(values.max()))
-                    histogram += np.bincount(values - minimum, minlength=len(histogram)).astype(np.uint64)
+                    return (float(values.min()), float(values.max()),
+                            np.bincount(values - minimum, minlength=len(histogram)).astype(np.uint64))
             else:
                 values = raw.astype(np.float64, copy=False)
                 finite = values[np.isfinite(values)]
                 if finite.size:
-                    low = min(low, float(finite.min()))
-                    high = max(high, float(finite.max()))
+                    return float(finite.min()), float(finite.max()), None
+            return math.inf, -math.inf, None
+
+        for block_low, block_high, block_histogram in process_blocks(summarize):
+            done += 1
+            if progress is not None:
+                progress(done, total)
+            low, high = min(low, block_low), max(high, block_high)
+            if block_histogram is not None:
+                histogram += block_histogram
         if not math.isfinite(low):
             bounds[channel] = (None, None)
         elif percentile:
@@ -152,13 +152,12 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             low, high = bounds[channel]
             statistics.append({"method": settings.normalization, "lower": low, "upper": high,
                                "filter_method": settings.filter_method, "filter_radius": settings.filter_radius})
-    for y, x, raw_channels in read_blocks(distinct):
+    def convert_block(position):
+        y, x = position
         converted = {}
-        for channel, raw in zip(distinct, raw_channels, strict=True):
+        for channel in distinct:
+            raw = read(channel, y, x)
             values = raw.astype(np.float64, copy=False)
-            done += 1
-            if progress is not None:
-                progress(done, total)
             low, high = bounds[channel]
             if low is None or high is None or high <= low or not all(map(math.isfinite, (low, high))):
                 result = np.zeros(values.shape, dtype=np.uint8)
@@ -173,5 +172,11 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
         for color, channel in enumerate(channels):
             if axes.channel is None or channel is not None:
                 rgb[..., color] = converted[channel]
+        return y, x, rgb
+
+    for y, x, rgb in process_blocks(convert_block):
+        done += len(distinct)
+        if progress is not None:
+            progress(done, total)
         output[y, x, :] = rgb
     return tuple(statistics)

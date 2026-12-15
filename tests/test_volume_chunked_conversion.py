@@ -18,7 +18,7 @@ from simple_napari_cci_annotator._volume_chunked_conversion import convert_slice
 ])
 @pytest.mark.parametrize("invert", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
-@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("workers", [1, 7])
 def test_chunked_conversion_matches_full_slice(tmp_path, method, lower, upper, invert, multi, workers):
     zarr = pytest.importorskip("zarr", minversion="3")
     rng = np.random.default_rng(42)
@@ -97,7 +97,7 @@ def test_large_median_percentile_blocks_match_full_plane():
     volume = VolumeAdapter().prepare(image, settings)
     expected = volume.convert_slice(0).image
     output = np.empty(expected.data.shape, dtype=np.uint8)
-    stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=1024)
+    stats = convert_slice_to_chunks(volume, 0, output, chunk_xy=1024, workers=7)
     np.testing.assert_array_equal(output, expected.data)
     assert stats == expected.normalization_stats
 

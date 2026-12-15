@@ -1,6 +1,7 @@
 """Disk-backed single-slice conversion, tile inference and mask assembly."""
 
 import tempfile
+import os
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,17 @@ from ._volume_chunked_conversion import convert_slice_to_chunks
 from ._volume_chunked_fusion import fuse_tile_chunks
 from ._volume_chunked_tiles import predict_tiles_to_chunks
 from ._volume_zarr import _require_zarr
+
+
+def _conversion_plan(height, width, settings):
+    inference = settings.inference
+    other_estimate = (inference.tile_size**2 * (256 + 16 * (settings.tile_batch_size - 1))
+                      + max(height, width) * 32)
+    chunk = 1024 if other_estimate + 1024**2 * 192 <= settings.memory_budget_bytes else 512
+    cpu_workers = max(1, (os.cpu_count() or 1) - 1)
+    workers = max(1, min(cpu_workers, 256, (settings.memory_budget_bytes - other_estimate)
+                         // (chunk**2 * 96)))
+    return chunk, workers
 
 
 def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
@@ -27,11 +39,7 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
     chunk = 512
     # Larger conversion blocks reduce repeated halo reads from the source.
     # Retain the conservative array budget for the larger working buffers.
-    other_estimate = (inference.tile_size**2 * (256 + 16 * (settings.tile_batch_size - 1))
-                      + max(height, width) * 32)
-    conversion_chunk = 1024 if other_estimate + 1024**2 * 192 <= settings.memory_budget_bytes else chunk
-    conversion_workers = max(1, min(4, (settings.memory_budget_bytes - other_estimate)
-                                    // (conversion_chunk**2 * 192)))
+    conversion_chunk, conversion_workers = _conversion_plan(height, width, settings)
     chunks = (min(chunk, height), min(chunk, width))
     with tempfile.TemporaryDirectory(prefix=".cci-chunks-", dir=Path(store.root)) as work:
         group = zarr.open_group(work, mode="w", zarr_format=3)
@@ -39,7 +47,7 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
                                  chunks=(*chunks, 3), dtype="uint8")
         stats = convert_slice_to_chunks(
             volume, z_index, rgb, chunk_xy=conversion_chunk, workers=conversion_workers, cancelled=cancelled,
-            progress=(lambda n, total: progress(n, total, "Converting chunks")) if progress else None,
+            progress=(lambda n, total: progress(n, total, f"Converting chunks ({conversion_workers} workers)")) if progress else None,
         )
         fused = group.create_array("fused", shape=(height, width), chunks=chunks, dtype="uint32")
         if tile_mode:

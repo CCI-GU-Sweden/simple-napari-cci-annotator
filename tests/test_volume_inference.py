@@ -420,6 +420,15 @@ def test_mask_verification_reads_chunk_rows_once_and_keeps_checksum():
     assert source.reads[0][1] == slice(0, 512)
 
 
+def test_conversion_worker_plan_respects_cpus_and_memory(monkeypatch):
+    from simple_napari_cci_annotator._volume_chunked_pipeline import _conversion_plan
+    monkeypatch.setattr("simple_napari_cci_annotator._volume_chunked_pipeline.os.cpu_count", lambda: 8)
+    settings = VolumeInferenceSettings(InferenceSettings(tile_size=512), chunked=True)
+    assert _conversion_plan(31526, 32133, settings) == (1024, 7)
+    constrained = replace(settings, memory_budget_bytes=128 * 1024**2)
+    assert _conversion_plan(31526, 32133, constrained) == (512, 2)
+
+
 def test_sampled_open_checks_saved_sample_checksum_and_legacy_limitation(tmp_path):
     import json
     import zarr
@@ -461,16 +470,23 @@ def test_fast_resume_samples_older_slices_and_fully_checks_last(tmp_path, monkey
     assert calls == [(0, "sample"), (1, "sample"), (2, "full")]
 
 
-def test_parallel_sampled_fingerprint_keeps_original_byte_order():
+@pytest.mark.parametrize("lazy", [False, True])
+def test_parallel_sampled_fingerprint_keeps_original_byte_order(lazy):
     import hashlib
     from simple_napari_cci_annotator._volume_inference import _source_digest
 
-    source = volume(shape=(5, 600, 700))
+    raw = np.arange(5 * 600 * 700, dtype=np.uint16).reshape(5, 600, 700)
+    if lazy:
+        import dask.array as da
+        data = da.from_array(raw, chunks=(1, 256, 256))
+    else:
+        data = raw
+    source = volume(shape=raw.shape, data=data)
     expected = hashlib.sha256()
     positions = sorted({(0, 0), (44, 94), (88, 188)})
     for z in range(5):
         for y, x in positions:
-            expected.update(np.ascontiguousarray(source.data[z, y:y + 512, x:x + 512]).tobytes())
+            expected.update(np.ascontiguousarray(raw[z, y:y + 512, x:x + 512]).tobytes())
     assert _source_digest(source, scheme="sample-v1") == expected.hexdigest()
 
 
