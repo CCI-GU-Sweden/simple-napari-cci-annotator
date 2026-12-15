@@ -79,10 +79,11 @@ class _VolumeLoadWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, root, *, allow_partial=False, volume=None, source=None):
+    def __init__(self, root, *, allow_partial=False, volume=None, source=None, sample_masks=False):
         super().__init__()
         self.root = Path(root)
         self.allow_partial = allow_partial
+        self.sample_masks = sample_masks
         self.volume = volume
         self.source = source
         self._cancel = Event()
@@ -95,6 +96,7 @@ class _VolumeLoadWorker(QThread):
             with VolumeMaskStore.open(
                 self.root, cancelled=self._cancel.is_set,
                 progress=lambda n, total: self.progress.emit(n, total, "Verifying saved masks"),
+                verification="sample" if self.sample_masks else "full",
             ) as store:
                 manifest = store.manifest
                 array = store.mask_array(unique_ids=True, allow_partial=self.allow_partial)
@@ -278,6 +280,12 @@ class VolumePanel(QWidget):
         self.open_button = QPushButton("Open Saved Run")
         self.open_button.clicked.connect(self._choose_run)
         self.allow_partial = QCheckBox("Show completed slices from an incomplete run")
+        self.sample_masks = QCheckBox("Fast open: sample saved masks")
+        self.sample_masks.setToolTip(
+            "Read three regions per completed slice. Corruption outside sampled regions may go undetected. "
+            "Older runs lack saved sample checksums, so sampled pixels can only be checked for valid instance IDs. "
+            "Resuming inference still performs full verification."
+        )
         self.link_pixels = QSpinBox()
         self.link_pixels.setRange(1, 2147483647)
         self.link_pixels.setValue(1)
@@ -349,6 +357,7 @@ class VolumePanel(QWidget):
         layout.addWidget(self.readiness_label)
         layout.addWidget(self.preview_button)
         layout.addWidget(self.allow_partial)
+        layout.addWidget(self.sample_masks)
         layout.addLayout(actions)
         assembly_actions = QHBoxLayout()
         assembly_actions.addWidget(self.assemble_button)
@@ -361,7 +370,7 @@ class VolumePanel(QWidget):
         for control in (
             self.source_combo, *self.axis_combos.values(), self.z_start, self.z_stop,
             self.preview_z, self.policy, self.memory_mb, self.invert, self.output_input,
-            self.run_input, self.allow_partial, self.preview_button,
+            self.run_input, self.allow_partial, self.sample_masks, self.preview_button,
         ):
             control.setToolTip({
                 self.source_combo: "Choose a source volume; generated previews are excluded.",
@@ -507,6 +516,7 @@ class VolumePanel(QWidget):
             self.tile_batch_size,
             self.invert, self.output_input, self.output_button, self.run_input,
             self.allow_partial,
+            self.sample_masks,
             self.link_pixels, self.link_fraction, self.link_iou,
         ):
             control.setEnabled(enabled)
@@ -765,7 +775,7 @@ class VolumePanel(QWidget):
             snapshot = SimpleNamespace(**fields)
         self.load_worker = _VolumeLoadWorker(
             root, allow_partial=self.allow_partial.isChecked(), volume=volume,
-            source=snapshot,
+            source=snapshot, sample_masks=self.sample_masks.isChecked(),
         )
         self.load_worker.progress.connect(self._progress)
         self.load_worker.succeeded.connect(self._loaded)
@@ -824,7 +834,12 @@ class VolumePanel(QWidget):
                 manifest["contract"].get("source_fingerprint_scheme") == "sample-v1" else
                 "Raw volume aligned.") if matched and source_present else "Raw overlay unavailable: select the matching source volume and reopen."
         partial = " Missing slices are unfinished, shown as zeros." if completed < total else ""
-        self.status.setText(f"3D: {completed}/{total} slices · {len(records)} unassembled instances. {note}{partial}")
+        verification = ""
+        if self.load_worker is not None and self.load_worker.sample_masks:
+            legacy = any(entry["complete"] and "mask_sample_sha256" not in entry for entry in manifest["slices"])
+            verification = (" Sampled mask checks only; older slices lack sample checksums."
+                            if legacy else " Sampled mask checks only.")
+        self.status.setText(f"3D: {completed}/{total} slices · {len(records)} unassembled instances. {note}{partial}{verification}")
 
     def _label_details(self, layer, by_id):
         record = by_id.get(layer.selected_label)

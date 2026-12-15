@@ -47,13 +47,24 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _mask_digest(mask: np.ndarray) -> str:
     digest = hashlib.sha256()
     for block in _mask_blocks(mask):
-        digest.update(np.ascontiguousarray(block).tobytes())
+        digest.update(memoryview(np.ascontiguousarray(block)).cast("B"))
     return digest.hexdigest()
 
 
 def _mask_blocks(mask, *, target_bytes=4 * 1024 * 1024):
     """Stream full-width rows in C order so checksums remain compatible."""
     rows = max(1, target_bytes // max(1, mask.shape[1] * np.dtype(mask.dtype).itemsize))
+    source = getattr(mask, "masks", mask)
+    chunks = getattr(source, "chunks", None)
+    if chunks is not None:
+        chunk_rows = chunks[-2]
+        if isinstance(chunk_rows, tuple):
+            chunk_rows = chunk_rows[0]
+        chunk_rows = int(chunk_rows)
+        # A full chunk row avoids repeatedly decompressing each Zarr chunk.
+        # Keep the working array bounded even for exceptionally wide planes.
+        if chunk_rows * mask.shape[1] * np.dtype(mask.dtype).itemsize <= 128 * 1024 * 1024:
+            rows = max(chunk_rows, (rows // chunk_rows) * chunk_rows)
     for start in range(0, mask.shape[0], rows):
         yield np.asarray(mask[start:min(start + rows, mask.shape[0]), :])
 
@@ -63,6 +74,35 @@ def _mask_ids(mask):
     for block in _mask_blocks(mask):
         present.update(int(value) for value in np.unique(block) if value)
     return present
+
+
+def _mask_digest_and_ids(mask, *, cancelled=None):
+    """Verify every pixel and collect labels in a single sequential pass."""
+    digest = hashlib.sha256()
+    present = set()
+    for block in _mask_blocks(mask):
+        if cancelled is not None and cancelled():
+            raise InferenceCancelled("Stored run verification cancelled.")
+        digest.update(memoryview(np.ascontiguousarray(block)).cast("B"))
+        # Restrict the temporary sorting buffer for wide chunk-aligned rows.
+        for x in range(0, block.shape[1], 512):
+            present.update(int(value) for value in np.unique(block[:, x:x + 512]) if value)
+    return digest.hexdigest(), present
+
+
+def _mask_sample_digest_and_ids(mask, *, cancelled=None):
+    """Hash three deterministic 512x512 regions, in top-left to bottom-right order."""
+    height, width = mask.shape
+    positions = sorted({(0, 0), (max(0, (height - 512) // 2), max(0, (width - 512) // 2)),
+                        (max(0, height - 512), max(0, width - 512))})
+    digest, present = hashlib.sha256(), set()
+    for y, x in positions:
+        if cancelled is not None and cancelled():
+            raise InferenceCancelled("Stored run verification cancelled.")
+        block = np.ascontiguousarray(mask[y:y + 512, x:x + 512])
+        digest.update(memoryview(block).cast("B"))
+        present.update(int(value) for value in np.unique(block) if value)
+    return digest.hexdigest(), present
 
 
 def _writer_lock(root: Path):
@@ -145,13 +185,15 @@ class VolumeMaskStore:
     @classmethod
     def open(
         cls, root: Path, *, writable: bool = False, recover: bool = False,
-        cancelled=None, progress=None,
+        cancelled=None, progress=None, verification="full",
     ) -> VolumeMaskStore:
         """Verify committed masks and records one plane at a time.
 
         Recovery removes damaged slice commits from the in-memory manifest.
         Nothing on disk changes until the caller starts the validated run.
         """
+        if verification not in {"full", "sample"} or (verification == "sample" and (writable or recover)):
+            raise VolumeStorageError("Sample verification is available only when opening a run read-only.")
         root = Path(root).expanduser().resolve()
         writer = _writer_lock(root) if writable else None
         masks = None
@@ -189,7 +231,7 @@ class VolumeMaskStore:
                 if not entry["complete"]:
                     continue
                 try:
-                    store._verify_slice(index)
+                    store._verify_slice(index, cancelled=cancelled, verification=verification)
                 except (VolumeStorageError, OSError, TypeError, ValueError):
                     if not recover:
                         raise
@@ -245,7 +287,7 @@ class VolumeMaskStore:
         z_index = self._manifest["slices"][index]["z_index"]
         return self.root / "slices" / f"z{z_index:06d}.json"
 
-    def _verify_slice(self, index: int) -> None:
+    def _verify_slice(self, index: int, *, cancelled=None, verification="full") -> None:
         entry = self._manifest["slices"][index]
         path = self._metadata_path(index)
         try:
@@ -260,11 +302,21 @@ class VolumeMaskStore:
             metadata.get("z_index") != entry["z_index"]
             or metadata.get("shape") != list(mask.shape)
             or metadata.get("mask_sha256") != entry.get("mask_sha256")
-            or _mask_digest(mask) != entry.get("mask_sha256")
         ):
             raise VolumeStorageError("Slice mask checksum or metadata does not match.")
         records = metadata.get("instances", {})
-        present = {str(value) for value in _mask_ids(mask)}
+        if verification == "sample":
+            digest, identifiers = _mask_sample_digest_and_ids(mask, cancelled=cancelled)
+            expected = entry.get("mask_sample_sha256")
+            if expected is not None and digest != expected:
+                raise VolumeStorageError("Slice sampled mask checksum does not match.")
+            if not {str(value) for value in identifiers}.issubset(records) or len(records) != entry.get("instance_count"):
+                raise VolumeStorageError("Slice sampled mask contains IDs without instance records.")
+            return
+        digest, identifiers = _mask_digest_and_ids(mask, cancelled=cancelled)
+        if digest != entry.get("mask_sha256"):
+            raise VolumeStorageError("Slice mask checksum or metadata does not match.")
+        present = {str(value) for value in identifiers}
         if set(records) != present or len(records) != entry.get("instance_count"):
             raise VolumeStorageError("Slice instance records do not match the mask.")
 
@@ -303,10 +355,9 @@ class VolumeMaskStore:
         mask = result.mask
         if tuple(mask.shape) != self._masks.shape[1:] or np.dtype(mask.dtype) != np.dtype("uint32"):
             raise VolumeStorageError("Prediction mask must match the stored uint32 XY plane.")
-        present = _mask_ids(mask)
+        mask_digest, present = _mask_digest_and_ids(mask)
         if present != set(result.instances) or present != set(range(1, len(present) + 1)):
             raise VolumeStorageError("Slice IDs must be compact and match instance records.")
-        mask_digest = _mask_digest(mask)
         metadata = {
             "z_index": int(z_index), "shape": list(mask.shape),
             "mask_sha256": mask_digest,
@@ -345,6 +396,7 @@ class VolumeMaskStore:
         entry = {
             "z_index": int(z_index), "complete": True,
             "mask_sha256": mask_digest,
+            "mask_sample_sha256": _mask_sample_digest_and_ids(mask)[0],
             "metadata_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "instance_count": len(result.instances),
         }

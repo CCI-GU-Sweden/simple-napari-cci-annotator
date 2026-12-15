@@ -398,6 +398,52 @@ def test_sampled_source_fingerprint_detects_sampled_changes_only():
     assert _source_digest(source, scheme="sample-v1") != before
 
 
+def test_mask_verification_reads_chunk_rows_once_and_keeps_checksum():
+    import hashlib
+    from simple_napari_cci_annotator._volume_store import _MaskPlane, _mask_digest_and_ids
+
+    class ChunkedSource:
+        def __init__(self):
+            self.data = (np.arange(1025 * 2000, dtype=np.uint32) % 4).reshape(1, 1025, 2000)
+            self.shape, self.dtype, self.chunks = self.data.shape, self.data.dtype, (1, 128, 128)
+            self.reads = []
+
+        def __getitem__(self, index):
+            self.reads.append(index)
+            return self.data[index]
+
+    source = ChunkedSource()
+    digest, ids = _mask_digest_and_ids(_MaskPlane(source, 0))
+    assert digest == hashlib.sha256(source.data[0].tobytes()).hexdigest()
+    assert ids == {1, 2, 3}
+    assert len(source.reads) == 3
+    assert source.reads[0][1] == slice(0, 512)
+
+
+def test_sampled_open_checks_saved_sample_checksum_and_legacy_limitation(tmp_path):
+    import json
+    import zarr
+
+    root = tmp_path / "run"
+    runner(tmp_path, source=volume(shape=(1, 8, 9))).run(root)
+    with VolumeMaskStore.open(root, verification="sample") as store:
+        assert store.completed_count == 1
+    mask = zarr.open_array(str(root / "slice_masks.zarr"), mode="r+")
+    mask[0, 0, 0] = 0
+    with pytest.raises(VolumeStorageError, match="sampled mask checksum"):
+        VolumeMaskStore.open(root, verification="sample")
+    manifest_path = root / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    del manifest["slices"][0]["mask_sample_sha256"]
+    manifest_path.write_text(json.dumps(manifest))
+    with VolumeMaskStore.open(root, verification="sample") as store:
+        assert store.completed_count == 1
+    with pytest.raises(VolumeStorageError):
+        VolumeMaskStore.open(root)
+    with pytest.raises(VolumeStorageError, match="read-only"):
+        VolumeMaskStore.open(root, writable=True, verification="sample")
+
+
 def test_parallel_sampled_fingerprint_keeps_original_byte_order():
     import hashlib
     from simple_napari_cci_annotator._volume_inference import _source_digest
