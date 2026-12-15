@@ -2,7 +2,7 @@
 
 import math
 from concurrent.futures import ThreadPoolExecutor
-from itertools import islice
+from collections import deque
 
 import numpy as np
 
@@ -78,10 +78,21 @@ def convert_slice_to_chunks(volume, z_index, output, *, chunk_xy=512, workers=1,
             for position in positions:
                 yield process(position)
             return
-        # Bound prefetched blocks and preserve order for deterministic output.
+        # Keep a bounded rolling window of tasks in flight while the caller
+        # merges histograms or writes completed chunks. Preserve block order.
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            while group := list(islice(positions, workers)):
-                yield from executor.map(process, group)
+            pending = deque()
+            for _ in range(workers):
+                position = next(positions, None)
+                if position is None:
+                    break
+                pending.append(executor.submit(process, position))
+            while pending:
+                result = pending.popleft().result()
+                position = next(positions, None)
+                if position is not None:
+                    pending.append(executor.submit(process, position))
+                yield result
 
     bounds = {}
     for channel in distinct:

@@ -149,6 +149,12 @@ def test_chunked_volume_runner_matches_existing_predictions(tmp_path, shape):
     standard = runner(tmp_path, source=source, predictor=predictor).run(tmp_path / "standard")
     settings = VolumeInferenceSettings(INFERENCE, memory_budget_bytes=128 * 1024**2, chunked=True)
     chunked = runner(tmp_path, source=source, predictor=predictor, settings=settings).run(tmp_path / "chunked")
+    import csv
+    with (chunked.run_root / "conversion_speed.csv").open(newline="", encoding="utf-8") as stream:
+        timings = list(csv.DictReader(stream))
+    assert len(timings) == shape[0]
+    assert all(float(item["statistics_seconds"]) >= 0 and float(item["rgb_output_seconds"]) >= 0
+               for item in timings)
     with VolumeMaskStore.open(standard.run_root) as normal, VolumeMaskStore.open(chunked.run_root) as out:
         assert out.manifest["contract"]["execution_mode"] == "chunked-v1"
         for z in source.selection.z_indices:

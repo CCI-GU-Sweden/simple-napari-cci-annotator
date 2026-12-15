@@ -2,6 +2,8 @@
 
 import tempfile
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -45,10 +47,35 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
         group = zarr.open_group(work, mode="w", zarr_format=3)
         rgb = group.create_array("rgb", shape=(height, width, 3),
                                  chunks=(*chunks, 3), dtype="uint8")
+        conversion_started = time.monotonic()
+        statistics_finished = None
+
+        def conversion_progress(current, total):
+            nonlocal statistics_finished
+            now = time.monotonic()
+            if current >= total // 2 and statistics_finished is None:
+                statistics_finished = now
+            phase = "statistics" if statistics_finished is None else "RGB output"
+            if progress is not None:
+                progress(current, total, f"Converting chunks · {phase} · {conversion_workers} workers")
+
         stats = convert_slice_to_chunks(
             volume, z_index, rgb, chunk_xy=conversion_chunk, workers=conversion_workers, cancelled=cancelled,
-            progress=(lambda n, total: progress(n, total, f"Converting chunks ({conversion_workers} workers)")) if progress else None,
+            progress=conversion_progress,
         )
+        conversion_finished = time.monotonic()
+        if statistics_finished is not None:
+            try:
+                log_path = Path(store.root) / "conversion_speed.csv"
+                new_log = not log_path.exists()
+                with log_path.open("a", encoding="utf-8") as log:
+                    if new_log:
+                        log.write("timestamp_utc,z_index,chunk_size,workers,statistics_seconds,rgb_output_seconds\n")
+                    log.write(f"{datetime.now(timezone.utc).isoformat()},{z_index},{conversion_chunk},"
+                              f"{conversion_workers},{statistics_finished - conversion_started:.3f},"
+                              f"{conversion_finished - statistics_finished:.3f}\n")
+            except OSError:
+                pass  # Timing is optional and must not interrupt inference.
         fused = group.create_array("fused", shape=(height, width), chunks=chunks, dtype="uint32")
         if tile_mode:
             padded = (height + (-height) % core, width + (-width) % core)
