@@ -48,7 +48,7 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
                 progress(0, 1, "Fusing tile seams")
             records, mapping, pairs, conflicts, ambiguous = fuse_tile_chunks(
                 temporary, fused, core, registry.records, classes,
-                chunk_xy=chunk, cancelled=cancelled,
+                chunk_xy=chunk, cancelled=cancelled, progress=progress,
             )
             cleanup = tuple(item for tile_id in sorted(registry.cleanup) for item in registry.cleanup[tile_id])
             provenance = {
@@ -78,7 +78,7 @@ def predict_chunked_slice(volume, z_index, predictor, classes, settings, store,
         if progress is not None:
             progress(0, 1, "Splitting connected components")
         nodes, component_mapping = split_components_to_chunks(
-            fused, components, output, records, chunk_xy=chunk, cancelled=cancelled,
+            fused, components, output, records, chunk_xy=chunk, cancelled=cancelled, progress=progress,
         )
         provenance["slice_components"] = component_mapping
         plane = volume.selection.plane(z_index)

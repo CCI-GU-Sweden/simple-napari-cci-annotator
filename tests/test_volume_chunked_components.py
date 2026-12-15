@@ -26,10 +26,16 @@ def test_components_match_full_plane_across_chunk_boundaries(tmp_path, chunk, se
                                 chunks=(chunk, chunk), dtype="uint64", zarr_format=3)
     output = zarr.create_array(store=str(tmp_path / "output.zarr"), shape=mask.shape,
                                chunks=(chunk, chunk), dtype="uint32", zarr_format=3)
-    actual_records, provenance = split_components_to_chunks(original, scratch, output, records, chunk_xy=chunk)
+    progress = []
+    actual_records, provenance = split_components_to_chunks(
+        original, scratch, output, records, chunk_xy=chunk,
+        progress=lambda current, total, stage: progress.append((current, total, stage)),
+    )
     np.testing.assert_array_equal(output[:], expected.mask)
     assert actual_records == expected.instances
     assert provenance == expected.provenance["slice_components"]
+    assert any(current == total and stage == "Writing connected components"
+               for current, total, stage in progress)
 
 
 def test_empty_slice_is_supported():

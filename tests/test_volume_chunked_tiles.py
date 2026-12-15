@@ -10,7 +10,7 @@ from simple_napari_cci_annotator._segmentation_tiling import (
 )
 from simple_napari_cci_annotator._tiled_inference import InferenceCancelled, InferenceSettings
 from simple_napari_cci_annotator._volume_chunked_tiles import predict_tiles_to_chunks
-from simple_napari_cci_annotator._volume_chunked_fusion import _chunked_seams, fuse_tile_chunks
+from simple_napari_cci_annotator._volume_chunked_fusion import _chunked_seams, _update_geometry, fuse_tile_chunks
 
 
 class Predictor:
@@ -49,9 +49,13 @@ def test_chunked_tiles_match_existing_seam_fusion(tmp_path, shape, batch_size):
     assert metadata["padding"] == expected.provenance["padding"]
     fused = zarr.create_array(store=str(tmp_path / "fused.zarr"), shape=shape,
                               chunks=(17, 19), dtype="uint32", zarr_format=3)
+    progress = []
     records, mapping, pairs, conflicts, ambiguous = fuse_tile_chunks(
         output, fused, core, registry.records, {0: "Cell"}, chunk_xy=19,
+        progress=lambda current, total, stage: progress.append((current, total, stage)),
     )
+    assert any(current == total and stage == "Writing fused mask"
+               for current, total, stage in progress)
     np.testing.assert_array_equal(fused[:], expected.mask)
     assert records == expected.instances
     assert pairs == equivalences
@@ -72,3 +76,15 @@ def test_chunked_seams_preserve_class_conflicts_and_ambiguity():
                                  (0, 0, 1, 1), 1) for i, cls in [(1, 0), (2, 1), (3, 0), (4, 0), (5, 1)]}
     expected = _seam_equivalences(mask, 2, records)
     assert _chunked_seams(mask, 2, records, 1, lambda: None) == expected
+
+
+def test_sparse_geometry_accumulates_area_and_bounds():
+    geometry = {}
+    first = np.zeros((20, 20), dtype=np.uint32)
+    first[1, 2] = first[3, 5] = 7
+    first[0, 0] = 11
+    _update_geometry(geometry, first, 10, 20)
+    second = np.zeros_like(first)
+    second[2, 1] = 7
+    _update_geometry(geometry, second, 30, 40)
+    assert geometry == {7: (3, (11, 22, 33, 42)), 11: (1, (10, 20, 11, 21))}

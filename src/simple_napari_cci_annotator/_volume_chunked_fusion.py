@@ -11,7 +11,7 @@ from ._tiled_inference import InferenceCancelled
 
 
 def fuse_tile_chunks(temporary, output, core_size, records, classes, *,
-                     chunk_xy=512, cancelled=None):
+                     chunk_xy=512, cancelled=None, progress=None):
     """Fuse matching seam IDs and write the cropped, compact mask in blocks.
 
     This preserves all branches, but the output still needs the separate
@@ -34,16 +34,25 @@ def fuse_tile_chunks(temporary, output, core_size, records, classes, *,
                 yield (slice(y, min(y + chunk_xy, shape[0])),
                        slice(x, min(x + chunk_xy, shape[1])))
 
+    def report(current, total, stage):
+        if progress is not None:
+            progress(current, total, stage)
+
+    def block_count(shape):
+        return ((shape[0] + chunk_xy - 1) // chunk_xy) * ((shape[1] + chunk_xy - 1) // chunk_xy)
+
     present = set()
-    for y, x in blocks(temporary.shape):
+    for index, (y, x) in enumerate(blocks(temporary.shape), 1):
         check()
         present.update(int(value) for value in np.unique(temporary[y, x]) if value)
+        report(index, block_count(temporary.shape), "Scanning tile labels")
     missing = present - set(records)
     if missing:
         raise SegmentationError(f"Tiled prediction produced IDs without metadata: {sorted(missing)}.")
     check()
-    pairs, conflicts, ambiguous = _chunked_seams(temporary, core_size, records, chunk_xy, check)
+    pairs, conflicts, ambiguous = _chunked_seams(temporary, core_size, records, chunk_xy, check, report)
     check()
+    report(0, 1, "Merging seam labels")
     union = _UnionFind(present)
     for left, right in pairs:
         union.union(left, right)
@@ -59,7 +68,7 @@ def fuse_tile_chunks(temporary, output, core_size, records, classes, *,
     keys = np.asarray(sorted(mapping), dtype=np.uint32)
     values = np.asarray([mapping[int(key)] for key in keys], dtype=np.uint32)
     geometry = {}
-    for y, x in blocks(output.shape):
+    for index, (y, x) in enumerate(blocks(output.shape), 1):
         check()
         block = np.asarray(temporary[y, x], dtype=np.uint32)
         result = np.zeros(block.shape, dtype=np.uint32)
@@ -68,6 +77,7 @@ def fuse_tile_chunks(temporary, output, core_size, records, classes, *,
             result[active] = values[np.searchsorted(keys, block[active])]
         output[y, x] = result
         _update_geometry(geometry, result, y.start, x.start)
+        report(index, block_count(output.shape), "Writing fused mask")
     fused_records = {}
     for identifier, (area, bbox) in geometry.items():
         members = ordered[identifier - 1]
@@ -83,13 +93,33 @@ def fuse_tile_chunks(temporary, output, core_size, records, classes, *,
 
 def _update_geometry(geometry, block, y_offset, x_offset):
     """Accumulate per-label areas and boxes in one pass over a chunk."""
-    identifiers, inverse, counts = np.unique(block, return_inverse=True, return_counts=True)
-    slices = find_objects((inverse.reshape(block.shape) + 1).astype(np.int32))
-    for identifier, count, region in zip(identifiers, counts, slices, strict=True):
-        if not identifier:
-            continue
-        y, x = region
-        bounds = (y.start + y_offset, x.start + x_offset, y.stop + y_offset, x.stop + x_offset)
+    nonzero = int(np.count_nonzero(block))
+    if not nonzero:
+        return
+    if nonzero * 4 < block.size:
+        positions = np.flatnonzero(block)
+        identifiers, inverse, counts = np.unique(block.ravel()[positions], return_inverse=True, return_counts=True)
+        yy, xx = np.divmod(positions, block.shape[1])
+        ymin = np.full(len(identifiers), block.shape[0], dtype=np.intp)
+        xmin = np.full(len(identifiers), block.shape[1], dtype=np.intp)
+        ymax = np.zeros(len(identifiers), dtype=np.intp)
+        xmax = np.zeros(len(identifiers), dtype=np.intp)
+        np.minimum.at(ymin, inverse, yy)
+        np.minimum.at(xmin, inverse, xx)
+        np.maximum.at(ymax, inverse, yy)
+        np.maximum.at(xmax, inverse, xx)
+        entries = ((identifier, count, (int(y0) + y_offset, int(x0) + x_offset,
+                                       int(y1) + y_offset + 1, int(x1) + x_offset + 1))
+                   for identifier, count, y0, x0, y1, x1 in
+                   zip(identifiers, counts, ymin, xmin, ymax, xmax, strict=True))
+    else:
+        identifiers, inverse, counts = np.unique(block, return_inverse=True, return_counts=True)
+        slices = find_objects((inverse.reshape(block.shape) + 1).astype(np.int32))
+        entries = ((identifier, count, (y.start + y_offset, x.start + x_offset,
+                                       y.stop + y_offset, x.stop + x_offset))
+                   for identifier, count, (y, x) in zip(identifiers, counts, slices, strict=True)
+                   if identifier)
+    for identifier, count, bounds in entries:
         key = int(identifier)
         if key in geometry:
             area, old = geometry[key]
@@ -100,7 +130,7 @@ def _update_geometry(geometry, block, y_offset, x_offset):
             geometry[key] = (int(count), bounds)
 
 
-def _chunked_seams(mask, core, records, chunk, check):
+def _chunked_seams(mask, core, records, chunk, check, progress=None):
     pairs = set()
     conflicts = {}
     neighbours = defaultdict(set)
@@ -129,15 +159,26 @@ def _chunked_seams(mask, core, records, chunk, check):
                     "orientation": orientation, "coordinate": coordinate,
                 })
 
+    total = ((mask.shape[0] - 1) // core * ((mask.shape[1] + chunk - 1) // chunk)
+             + (mask.shape[1] - 1) // core * ((mask.shape[0] + chunk - 1) // chunk))
+    done = 0
     for y in range(core, mask.shape[0], core):
         for x in range(0, mask.shape[1], chunk):
             check()
             region = slice(x, min(x + chunk, mask.shape[1]))
-            inspect(mask[y - 1, region], mask[y, region], "horizontal", y)
+            seam = np.asarray(mask[y - 1:y + 1, region])
+            inspect(seam[0], seam[1], "horizontal", y)
+            done += 1
+            if progress is not None:
+                progress(done, total, "Matching tile seams")
     for x in range(core, mask.shape[1], core):
         for y in range(0, mask.shape[0], chunk):
             check()
             region = slice(y, min(y + chunk, mask.shape[0]))
-            inspect(mask[region, x - 1], mask[region, x], "vertical", x)
+            seam = np.asarray(mask[region, x - 1:x + 1])
+            inspect(seam[:, 0], seam[:, 1], "vertical", x)
+            done += 1
+            if progress is not None:
+                progress(done, total, "Matching tile seams")
     ambiguous = {identifier for identifier, matches in neighbours.items() if len(matches) > 1}
     return tuple(sorted(pairs)), list(conflicts.values()), ambiguous
